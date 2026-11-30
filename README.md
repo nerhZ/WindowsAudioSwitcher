@@ -7,7 +7,7 @@ the rest of Windows follow the same device instead of splitting across outputs.
 Left or right click the tray icon, pick a device, done. Installed copies
 auto-update from GitHub Releases.
 
-![Image of running tray application, with context menu](screenshots/image.png)
+![Image of running application, with tray context menu](screenshots/image_1.png)
 
 ## Why was it built?
 
