@@ -1,0 +1,314 @@
+//! Windows Core Audio: enumerate active playback endpoints and switch the
+//! system default for all three roles (Console / Multimedia / Communications)
+//! at once.
+//!
+//! All Core Audio work runs directly on the main STA thread (which owns the
+//! Win32 tray message loop), reusing a single `IMMDeviceEnumerator` with zero
+//! background threads or idle polling.
+
+#[cfg(target_os = "windows")]
+mod policyconfig;
+
+/// One active playback endpoint on the host.
+#[derive(Debug, Clone)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default_console: bool,
+    pub is_default_multimedia: bool,
+    pub is_default_communications: bool,
+}
+
+impl AudioDevice {
+    /// True when this device holds all three role defaults (the app's contract).
+    pub fn is_default(&self) -> bool {
+        self.is_default_console && self.is_default_multimedia && self.is_default_communications
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use windows_impl::{list_devices, set_default, AudioEngine, ComGuard};
+
+#[cfg(not(target_os = "windows"))]
+pub struct AudioEngine;
+
+#[cfg(not(target_os = "windows"))]
+impl AudioEngine {
+    pub fn new() -> Result<Self, String> {
+        Err("Windows Audio Switcher requires Windows".to_string())
+    }
+
+    pub fn list_devices(&self) -> Result<Vec<AudioDevice>, String> {
+        Err("Windows Audio Switcher requires Windows".to_string())
+    }
+
+    pub fn set_default(&self, _device_id: &str) -> Result<(), String> {
+        Err("Windows Audio Switcher requires Windows".to_string())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_devices() -> Result<Vec<AudioDevice>, String> {
+    Err("Windows Audio Switcher requires Windows".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_default(_device_id: &str) -> Result<(), String> {
+    Err("Windows Audio Switcher requires Windows".to_string())
+}
+
+#[cfg(target_os = "windows")]
+mod windows_impl {
+    use super::policyconfig;
+    use super::AudioDevice;
+    use std::ffi::c_void;
+    use windows::core::{Error as WinError, PWSTR};
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::{
+        eCommunications, eConsole, eMultimedia, eRender, ERole, IMMDevice, IMMDeviceEnumerator,
+        MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED, STGM_READ,
+    };
+
+    // RPC_E_CHANGED_MODE: the thread is already in a different apartment.
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+    /// RAII guard for `CoInitializeEx` / `CoUninitialize`. Only uninitializes
+    /// COM if this guard actually initialized the apartment (`S_OK`).
+    pub struct ComGuard {
+        pub(crate) owns_init: bool,
+    }
+
+    impl ComGuard {
+        pub fn new() -> Result<Self, String> {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if hr.is_ok() {
+                Ok(Self {
+                    owns_init: hr.0 == 0,
+                })
+            } else if hr.0 == RPC_E_CHANGED_MODE {
+                Ok(Self { owns_init: false })
+            } else {
+                Err(format!("CoInitializeEx: {}", WinError::from_hresult(hr)))
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.owns_init {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// Persistent Core Audio handle living on the main STA thread. Reuses a
+    /// single `IMMDeviceEnumerator` across every menu open and device switch.
+    pub struct AudioEngine {
+        enumerator: IMMDeviceEnumerator,
+    }
+
+    impl AudioEngine {
+        pub fn new() -> Result<Self, String> {
+            let enumerator = create_enumerator()?;
+            Ok(Self { enumerator })
+        }
+
+        pub fn list_devices(&self) -> Result<Vec<AudioDevice>, String> {
+            list_devices_with(&self.enumerator)
+        }
+
+        pub fn set_default(&self, device_id: &str) -> Result<(), String> {
+            policyconfig::set_default_for_all_roles(device_id)
+                .map_err(|err| format!("IPolicyConfig::SetDefaultEndpoint: {err}"))?;
+            verify_all_roles(&self.enumerator, device_id)
+        }
+    }
+
+    fn create_enumerator() -> Result<IMMDeviceEnumerator, String> {
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|err| format!("CoCreateInstance(MMDeviceEnumerator): {err}"))
+    }
+
+    /// Owns a `PWSTR` allocated with `CoTaskMemAlloc` (`IMMDevice::GetId`).
+    struct CoTaskString(PWSTR);
+
+    impl CoTaskString {
+        fn to_rust_string(&self) -> String {
+            if self.0.is_null() {
+                return String::new();
+            }
+            String::from_utf16_lossy(unsafe { self.0.as_wide() })
+        }
+    }
+
+    impl Drop for CoTaskString {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(Some(self.0 .0 as *const c_void)) };
+                self.0 = PWSTR::null();
+            }
+        }
+    }
+
+    fn device_id(device: &IMMDevice) -> Result<String, String> {
+        let raw = CoTaskString(
+            unsafe { device.GetId() }.map_err(|err| format!("IMMDevice::GetId: {err}"))?,
+        );
+        Ok(raw.to_rust_string())
+    }
+
+    fn friendly_name(device: &IMMDevice) -> Result<String, String> {
+        let store = unsafe { device.OpenPropertyStore(STGM_READ) }
+            .map_err(|err| format!("IMMDevice::OpenPropertyStore: {err}"))?;
+        let value = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }
+            .map_err(|err| format!("IPropertyStore::GetValue(FriendlyName): {err}"))?;
+        Ok(value.to_string())
+    }
+
+    fn is_id(current: &Option<String>, id: &str) -> bool {
+        current
+            .as_deref()
+            .map(|default| default.eq_ignore_ascii_case(id))
+            .unwrap_or(false)
+    }
+
+    struct RoleDefaults {
+        console: Option<String>,
+        multimedia: Option<String>,
+        communications: Option<String>,
+    }
+
+    fn current_defaults(enumerator: &IMMDeviceEnumerator) -> RoleDefaults {
+        fn one(enumerator: &IMMDeviceEnumerator, role: ERole) -> Option<String> {
+            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) }.ok()?;
+            let raw = CoTaskString(unsafe { device.GetId() }.ok()?);
+            Some(raw.to_rust_string())
+        }
+        RoleDefaults {
+            console: one(enumerator, eConsole),
+            multimedia: one(enumerator, eMultimedia),
+            communications: one(enumerator, eCommunications),
+        }
+    }
+
+    fn list_devices_with(enumerator: &IMMDeviceEnumerator) -> Result<Vec<AudioDevice>, String> {
+        let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+            .map_err(|err| format!("EnumAudioEndpoints: {err}"))?;
+        let count = unsafe { collection.GetCount() }.map_err(|err| format!("GetCount: {err}"))?;
+
+        let defaults = current_defaults(enumerator);
+
+        let mut devices = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let device = unsafe { collection.Item(index) }
+                .map_err(|err| format!("IMMDeviceCollection::Item({index}): {err}"))?;
+            let id = device_id(&device)?;
+            let name = friendly_name(&device).unwrap_or_else(|_| "(unnamed device)".to_string());
+            devices.push(AudioDevice {
+                is_default_console: is_id(&defaults.console, &id),
+                is_default_multimedia: is_id(&defaults.multimedia, &id),
+                is_default_communications: is_id(&defaults.communications, &id),
+                id,
+                name,
+            });
+        }
+        Ok(devices)
+    }
+
+    fn verify_all_roles(enumerator: &IMMDeviceEnumerator, device_id: &str) -> Result<(), String> {
+        let actual = current_defaults(enumerator);
+        if is_id(&actual.console, device_id)
+            && is_id(&actual.multimedia, device_id)
+            && is_id(&actual.communications, device_id)
+        {
+            Ok(())
+        } else {
+            Err("default endpoint roles diverged after switching".to_string())
+        }
+    }
+
+    /// One-shot enumeration helper (initializes COM if needed).
+    pub fn list_devices() -> Result<Vec<AudioDevice>, String> {
+        let _com = ComGuard::new()?;
+        let enumerator = create_enumerator()?;
+        list_devices_with(&enumerator)
+    }
+
+    /// One-shot role switch helper (initializes COM if needed).
+    pub fn set_default(device_id: &str) -> Result<(), String> {
+        let _com = ComGuard::new()?;
+        let enumerator = create_enumerator()?;
+        policyconfig::set_default_for_all_roles(device_id)
+            .map_err(|err| format!("IPolicyConfig::SetDefaultEndpoint: {err}"))?;
+        verify_all_roles(&enumerator, device_id)
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    fn com_guard_reuses_existing_apartment() {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        assert!(hr.is_ok(), "test setup: STA init failed");
+
+        let guard = ComGuard::new().expect("apartment init must reuse existing apartment");
+        assert!(
+            !guard.owns_init,
+            "guard must not uninitialize an apartment it did not create"
+        );
+        drop(guard);
+
+        unsafe { CoUninitialize() };
+    }
+
+    #[test]
+    fn enumerates_active_render_endpoints() {
+        let devices = list_devices().expect("should enumerate endpoints");
+        assert!(
+            !devices.is_empty(),
+            "expected at least one playback device"
+        );
+        assert!(
+            devices.iter().any(|d| !d.name.is_empty()),
+            "names should be readable"
+        );
+    }
+
+    #[test]
+    fn exactly_one_multimedia_default() {
+        let devices = list_devices().unwrap();
+        let count = devices.iter().filter(|d| d.is_default_multimedia).count();
+        assert_eq!(
+            count, 1,
+            "exactly one device should be the multimedia default"
+        );
+    }
+
+    /// Idempotent no-op switch: re-asserts the current default across all three
+    /// roles. Marked `#[ignore]` so `cargo test` is safe on machines with active
+    /// audio; run with `cargo test -- --ignored` to verify `IPolicyConfig`.
+    #[test]
+    #[ignore]
+    fn policy_config_switch_is_idempotent() {
+        let devices = list_devices().unwrap();
+        let current = devices
+            .iter()
+            .find(|d| d.is_default_multimedia)
+            .expect("a multimedia default exists");
+        set_default(&current.id).expect("re-asserting the current default should succeed");
+        let after = list_devices().unwrap();
+        assert!(
+            after
+                .iter()
+                .any(|d| d.id == current.id && d.is_default()),
+            "device should still hold all three role defaults"
+        );
+    }
+}

@@ -1,11 +1,11 @@
 # Windows Audio Switcher
 
-A Windows tray app that sets any audio device as the default for Console,
-Multimedia, and Communications all at once - so Discord, games, and the rest of
-Windows follow the same device instead of splitting across outputs.
+A pure-Rust native Win32 tray app that sets any audio device as the default for
+Console, Multimedia, and Communications all at once - so Discord, games, and
+the rest of Windows follow the same device instead of splitting across outputs.
 
-Left or right click the tray icon, pick a device, done. Installed copies auto-update
-from GitHub Releases.
+Left or right click the tray icon, pick a device, done. Installed copies
+auto-update from GitHub Releases.
 
 ![Image of running tray application, with context menu](screenshots/image.png)
 
@@ -15,23 +15,30 @@ I frequently switch between wireless earbuds, headphones and speakers as my outp
 
 ## App Features
 
-### Extremely Lightweight
-App is ~11.8 MB downloaded, and only requires ~4MB of memory, which Windows trims to ~2MB at idle. Only has what you need to switch audio as quick as possible.
-
-### Device-change notifications (event-driven, delivered by Windows' Core Audio IMMNotificationClient):
-- Device added - a new audio endpoint appears (USB device plugged in, Bluetooth paired/connected)
-- Device removed - an endpoint disappears (USB unplugged, Bluetooth disconnected)
-- Device state changed - plug/unplug or enable/disable of an existing endpoint (e.g. jack insertion/removal on your motherboard audio)
-- Default device changed - the default output changes for any role: your own tray switch, a change in Windows Settings, or another app switching it
-- Property changed - endpoint metadata changes (e.g. a device renamed)
+### Ultra-Lightweight Native Win32
+- **~370 KB** single native binary and **~1.9 MB** RAM in Task Manager (zero WebView, zero JS runtime, zero background polling threads, **0 idle wakeups/sec**).
+- **On-demand fresh device menu**: queries Windows Core Audio directly when clicked, so newly plugged/unplugged USB/Bluetooth devices, renamed devices, and external default changes are always reflected instantly without polling.
+- **Native work-area positioning & dark mode**: anchors the menu cleanly above the taskbar via `TrackPopupMenuEx` (no overlap, no flicker) and follows Windows Light/Dark theme.
+- **Instant logon autostart**: uses a per-user Windows Scheduled Task (Normal priority, no admin required) to bypass Explorer's ~10s `HKCU\...\Run` startup delay.
 
 ## Codebase
 
 ### Tech-stack
-Tauri. Was originally built to be a SvelteKit/Tauri project - but the WebView is unnecessary bloat. Was stripped to just be a taskbar tray icon + context menu. All that's needed and uses much less RAM (and storage).
+Pure Rust + Win32 (`windows` crate):
+- `Shell_NotifyIconW` + `TrackPopupMenuEx` for the tray icon and on-demand context menu
+- Core Audio (`IMMDeviceEnumerator` + `IPolicyConfig`) on a single STA main thread
+- COM Task Scheduler (`ITaskService`) for fast per-user logon autostart
+- Native `WinHTTP` + `minisign-verify` for signed auto-updates from GitHub Releases
+
+### Building
+```powershell
+cargo build --release   # outputs target/release/windows-audio-switcher.exe (~370 KB)
+cargo test              # runs unit & Core Audio enumeration tests
+scripts/build.ps1       # builds release binary, NSIS installer, and .sig
+```
 
 ### Versioning
-The repo pins `version = "1.0.0"` in Cargo.toml; release versions come from the git tag instead. Tag `v1.0.6`, the release workflow builds and publishes 1.0.6, and installed copies auto-update.
+The repo pins `version = "1.0.0"` in `Cargo.toml`; release versions come from the git tag instead. Tag `v1.0.7`, the release workflow builds and publishes `1.0.7`, and installed copies auto-update.
 
 ## Credits
 

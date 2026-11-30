@@ -1,18 +1,16 @@
-# Regenerates the icon set from Flaticon source PNGs (upnow-graphic) in
-# src-tauri/icons/source/ (16.png, 24.png, 32.png required; 64, 128, 256, 512
+# Regenerates icons/icon.ico from Flaticon source PNGs (upnow-graphic) in
+# icons/source/ (16.png, 24.png, 32.png required; 64, 128, 256, 512
 # recommended). Every native size lands in the .ico as-is; only the sizes
 # Flaticon doesn't offer (20, 48) are derived.
 # Produces:
-#   - icon.ico           multi-size (16, 20, 24, 32, 48, 64, 128, 256) for
-#                        Explorer, taskbar and the MSI - Windows picks the
+#   - icons/icon.ico     multi-size (16, 20, 24, 32, 48, 64, 128, 256) for
+#                        Explorer, tray, taskbar, and NSIS - Windows picks the
 #                        right frame per DPI (256 is the ICO format cap)
-#   - 32x32.png          tray icon source (crisp 1:1 at 200% display scale)
-#   - 128x128.png, 128x128@2x.png  installer/asset sizes
 $ErrorActionPreference = "Stop"
 
 Add-Type -AssemblyName System.Drawing
 
-$iconsDir = (Resolve-Path "src-tauri\icons").Path
+$iconsDir = (Resolve-Path "icons").Path
 $sourceDir = Join-Path $iconsDir "source"
 
 foreach ($size in 16, 24, 32) {
@@ -96,9 +94,5 @@ function New-Ico {
 }
 
 New-Ico -Frames $frames -OutPath (Join-Path $iconsDir "icon.ico")
-
-[System.IO.File]::WriteAllBytes((Join-Path $iconsDir "32x32.png"), (Get-ScaledPng -Size 32 -SourcePath (Join-Path $sourceDir "32.png")))
-[System.IO.File]::WriteAllBytes((Join-Path $iconsDir "128x128.png"), (Get-ScaledPng -Size 128 -SourcePath (Get-FrameSource -Size 128)))
-[System.IO.File]::WriteAllBytes((Join-Path $iconsDir "128x128@2x.png"), (Get-ScaledPng -Size 256 -SourcePath (Get-FrameSource -Size 256)))
 
 Write-Host "Icons regenerated. Rebuild with scripts/build.ps1 to apply."

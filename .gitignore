@@ -1,6 +1,7 @@
 .DS_Store
-node_modules
-/src-tauri/target
+/target
+/dist-installer
+/tools/signer/target
 .env
 .env.*
 !.env.example

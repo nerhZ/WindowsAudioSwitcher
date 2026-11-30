@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use windows::core::{Interface, IUnknown, GUID, HRESULT, PCWSTR};
+use windows::core::{IUnknown, Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Media::Audio::{eCommunications, eConsole, eMultimedia, ERole};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
@@ -35,7 +35,7 @@ struct IPolicyConfigVtbl {
     ) -> HRESULT,
     add_ref: unsafe extern "system" fn(this: *mut c_void) -> u32,
     release: unsafe extern "system" fn(this: *mut c_void) -> u32,
-    // Opaque slots we never call - present only to keep the layout right.
+    // Opaque slots we never call - present only to keep the vtable layout exact.
     _get_mix_format: usize,        // 3
     _get_device_format: usize,     // 4
     _reset_device_format: usize,   // 5
@@ -74,19 +74,18 @@ impl PolicyConfig {
                 (Interface::vtable(&unknown).QueryInterface)(unknown.as_raw(), &iid, &mut raw)
             };
             if hr.is_ok() && !raw.is_null() {
-                // The vtable pointer is the first field of a COM object.
                 let vtbl = unsafe { *(raw as *const *const IPolicyConfigVtbl) };
                 return Ok(PolicyConfig { raw, vtbl });
             }
         }
         // E_NOINTERFACE - none of the known IID variants accepted.
-        Err(windows::core::Error::from_hresult(HRESULT(0x80004002u32 as i32)))
+        Err(windows::core::Error::from_hresult(HRESULT(
+            0x80004002u32 as i32,
+        )))
     }
 
-    fn set_default_endpoint(&self, device_id: &str, role: ERole) -> windows::core::Result<()> {
-        let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
-        let hr =
-            unsafe { ((*self.vtbl).set_default_endpoint)(self.raw, PCWSTR(wide.as_ptr()), role) };
+    fn set_default_endpoint(&self, device_id: PCWSTR, role: ERole) -> windows::core::Result<()> {
+        let hr = unsafe { ((*self.vtbl).set_default_endpoint)(self.raw, device_id, role) };
         if hr.is_ok() {
             Ok(())
         } else {
@@ -103,11 +102,13 @@ impl Drop for PolicyConfig {
     }
 }
 
-/// Set the device as the default for Console, Multimedia and Communications.
+/// Set the device as the default for Console, Multimedia, and Communications.
 pub(super) fn set_default_for_all_roles(device_id: &str) -> windows::core::Result<()> {
     let config = PolicyConfig::create()?;
+    let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+    let ptr = PCWSTR(wide.as_ptr());
     for role in [eConsole, eMultimedia, eCommunications] {
-        config.set_default_endpoint(device_id, role)?;
+        config.set_default_endpoint(ptr, role)?;
     }
     Ok(())
 }
