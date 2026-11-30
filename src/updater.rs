@@ -4,17 +4,20 @@
 //! Fetches the same `latest.json` manifest and base64-wrapped minisign `.sig`
 //! format used since v1.0.0 so existing installations upgrade seamlessly.
 
+#[cfg(target_os = "windows")]
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
+#[cfg(target_os = "windows")]
 use serde::Deserialize;
 
 use crate::log::log_line;
 use crate::settings::update_check_enabled;
 
+#[cfg(target_os = "windows")]
 const MANIFEST_URL: &str =
     "https://github.com/nerhZ/WindowsAudioSwitcher/releases/latest/download/latest.json";
 
@@ -22,22 +25,29 @@ const MANIFEST_URL: &str =
 pub const UPDATER_PUBKEY_B64: &str =
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU3NkMzNkRBMERBMjBGMTkKUldRWkQ2SU4yalpzNXhHRXVjVG9od2tSZ1FkMmZweVYrVjBjY2FxaG80L0FqNEJlandra05SUisK";
 
+#[cfg(target_os = "windows")]
 const PLATFORM_KEY: &str = "windows-x86_64";
 const TEMP_INSTALLER_PREFIX: &str = "Windows-Audio-Switcher-";
 const TEMP_INSTALLER_SUFFIX: &str = "-setup.exe";
+#[cfg(target_os = "windows")]
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+#[cfg(target_os = "windows")]
 const MAX_INSTALLER_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(target_os = "windows")]
 const STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(target_os = "windows")]
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 
 static CHECK_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "windows")]
 #[derive(Debug, Deserialize)]
 struct LatestManifest {
     version: String,
     platforms: HashMap<String, PlatformAsset>,
 }
 
+#[cfg(target_os = "windows")]
 #[derive(Debug, Deserialize)]
 struct PlatformAsset {
     url: String,

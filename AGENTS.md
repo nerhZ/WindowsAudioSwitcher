@@ -23,8 +23,9 @@ platforms (`main.rs`, `tray.rs`, `hotkey.rs`, `audio/mod.rs`, `autostart.rs`,
   `%LOCALAPPDATA%\com.audioswitch.app\app.log` (rotates at 256 KiB to
   `app.log.old`).
 - `settings.json` in the same dir (cached in memory, auto-migrated from legacy
-  `settings.txt`) stores `update_check_on_startup`, `starred_devices`,
-  `hidden_devices` (`{ id, name }`), and `cycle_hotkey` (`{ modifiers, vk }`).
+  `settings.txt`) stores `update_check_on_startup`, `auto_sync_roles`,
+  `starred_devices`, `hidden_devices` (`{ id, name }`), and `cycle_hotkey`
+  (`{ modifiers, vk }`).
 
 ## Architecture (single STA main thread, 0 idle wakeups)
 - `src/tray.rs`: Hidden top-level Win32 window (`WindowsAudioSwitcherTrayWnd` —

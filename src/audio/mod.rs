@@ -49,6 +49,10 @@ impl AudioEngine {
         None
     }
 
+    pub fn split_role_target(&self) -> Option<String> {
+        None
+    }
+
     pub fn list_devices(&self) -> Result<Vec<AudioDevice>, String> {
         Err("Windows Audio Switcher requires Windows".to_string())
     }
@@ -147,7 +151,7 @@ mod windows_impl {
             role: ERole,
             _id: &PCWSTR,
         ) -> CoreResult<()> {
-            if flow == eRender && role == eConsole {
+            if flow == eRender && (role == eConsole || role == eMultimedia || role == eCommunications) {
                 (self.on_change)();
             }
             Ok(())
@@ -217,6 +221,22 @@ mod windows_impl {
             let device =
                 unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
             friendly_name(&device).ok()
+        }
+
+        /// If the three render roles currently point at different endpoints,
+        /// returns the Multimedia (or Console) default ID to unify them onto;
+        /// returns `None` when all roles already agree.
+        pub fn split_role_target(&self) -> Option<String> {
+            let defaults = current_defaults(&self.enumerator);
+            let target = defaults.multimedia.as_deref().or(defaults.console.as_deref())?;
+            let all_match = is_id(&defaults.console, target)
+                && is_id(&defaults.multimedia, target)
+                && is_id(&defaults.communications, target);
+            if all_match {
+                None
+            } else {
+                Some(target.to_string())
+            }
         }
 
         pub fn list_devices(&self) -> Result<Vec<AudioDevice>, String> {

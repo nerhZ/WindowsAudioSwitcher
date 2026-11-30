@@ -20,6 +20,7 @@ pub fn run() -> Result<(), String> {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::c_void;
+    use std::time::{Duration, Instant};
 
     use windows::core::{w, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -72,11 +73,14 @@ mod windows_impl {
     // Menu command IDs (non-overlapping ranges).
     const CMD_AUTOSTART: u32 = 1;
     const CMD_UPDATE_CHECK_STARTUP: u32 = 2;
-    const CMD_SET_HOTKEY: u32 = 3;
-    const CMD_CHECK_UPDATES_NOW: u32 = 4;
-    const CMD_CLEAR_STARS: u32 = 5;
-    const CMD_UNHIDE_ALL: u32 = 6;
-    const CMD_QUIT: u32 = 7;
+    const CMD_AUTO_SYNC_ROLES: u32 = 3;
+    const CMD_SET_HOTKEY: u32 = 4;
+    const CMD_CHECK_UPDATES_NOW: u32 = 5;
+    const CMD_CLEAR_STARS: u32 = 6;
+    const CMD_UNHIDE_ALL: u32 = 7;
+    const CMD_QUIT: u32 = 8;
+
+    const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(2);
 
     const CMD_DEVICE_BASE: u32 = 1_000;
     const CMD_STAR_BASE: u32 = 2_000;
@@ -99,6 +103,7 @@ mod windows_impl {
         tooltip: String,
         previous_device_id: Option<String>,
         last_known_default_id: Option<String>,
+        last_auto_sync: Option<(String, Instant)>,
         audio: Option<AudioEngine>,
     }
 
@@ -180,6 +185,35 @@ mod windows_impl {
                 unsafe {
                     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                 }
+            }
+        }
+
+        /// When enabled, unify Console/Multimedia/Communications whenever an
+        /// external change (e.g. Bluetooth reconnect or Windows flyout) leaves
+        /// the three roles pointing at different endpoints.
+        fn sync_split_roles_if_needed(&mut self) {
+            if !settings::auto_sync_roles_enabled() {
+                return;
+            }
+            let Some(engine) = &self.audio else {
+                return;
+            };
+            let Some(target_id) = engine.split_role_target() else {
+                return;
+            };
+            if let Some((last_id, when)) = &self.last_auto_sync {
+                if last_id.eq_ignore_ascii_case(&target_id) && when.elapsed() < AUTO_SYNC_COOLDOWN {
+                    return;
+                }
+            }
+            self.last_auto_sync = Some((target_id.clone(), Instant::now()));
+            match engine.set_default(&target_id) {
+                Ok(_) => {
+                    self.last_known_default_id = Some(target_id);
+                    log_line("audio: auto-synced split roles");
+                    self.refresh_tooltip();
+                }
+                Err(err) => log_line(&format!("audio: auto-sync split roles failed: {err}")),
             }
         }
 
@@ -436,6 +470,19 @@ mod windows_impl {
                         "Check for updates on startup",
                     );
 
+                    let sync_flags = MF_STRING
+                        | if snap.auto_sync_roles {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        };
+                    append_str(
+                        settings_menu,
+                        sync_flags,
+                        CMD_AUTO_SYNC_ROLES as usize,
+                        "Auto-sync split roles",
+                    );
+
                     let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
                     let hk_label = match snap.cycle_hotkey {
@@ -579,6 +626,17 @@ mod windows_impl {
                         "update check on startup: {}",
                         if next { "enabled" } else { "disabled" }
                     ));
+                }
+                CMD_AUTO_SYNC_ROLES => {
+                    let next = !settings::auto_sync_roles_enabled();
+                    settings::set_auto_sync_roles_enabled(next);
+                    log_line(&format!(
+                        "auto-sync split roles: {}",
+                        if next { "enabled" } else { "disabled" }
+                    ));
+                    if next {
+                        self.sync_split_roles_if_needed();
+                    }
                 }
                 CMD_SET_HOTKEY => {
                     self.open_hotkey_dialog();
@@ -837,6 +895,7 @@ mod windows_impl {
                     return LRESULT(0);
                 }
                 WM_UPDATE_TOOLTIP => {
+                    state.sync_split_roles_if_needed();
                     state.refresh_tooltip();
                     return LRESULT(0);
                 }
@@ -936,6 +995,7 @@ mod windows_impl {
             tooltip: "Windows Audio Switcher".to_string(),
             previous_device_id: None,
             last_known_default_id: None,
+            last_auto_sync: None,
             audio,
         });
         let state_raw = Box::into_raw(state);

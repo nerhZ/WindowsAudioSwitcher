@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "src/**"
+      - "resources/**"
+      - "icons/icon.ico"
+      - "tools/**"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "src/**"
+      - "resources/**"
+      - "icons/icon.ico"
+      - "tools/**"
+      - ".github/workflows/ci.yml"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clippy (app)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (release signer)
+        run: cargo clippy --manifest-path tools/signer/Cargo.toml --all-targets -- -D warnings
+
+      - name: Unit tests
+        # Headless CI runners have no active audio playback endpoints; skip the
+        # two live-endpoint enumeration tests while still verifying COM guard
+        # and all pure unit tests.
+        run: cargo test -- --skip audio::tests::enumerates --skip audio::tests::exactly_one
+
+  linux-stubs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify non-Windows stubs compile cleanly
+        run: cargo clippy --all-targets -- -D warnings

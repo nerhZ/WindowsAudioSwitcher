@@ -60,6 +60,9 @@ pub struct HiddenDevice {
 #[serde(default)]
 pub struct AppSettings {
     pub update_check_on_startup: bool,
+    /// When enabled, automatically unifies all 3 roles whenever Windows or
+    /// another app changes only the Multimedia default and splits roles.
+    pub auto_sync_roles: bool,
     /// Ordered list of starred playback device IDs to cycle through.
     pub starred_devices: Vec<String>,
     /// Playback devices hidden from the main menu (`Shift+Click` to hide).
@@ -72,6 +75,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             update_check_on_startup: true,
+            auto_sync_roles: true,
             starred_devices: Vec::new(),
             hidden_devices: Vec::new(),
             cycle_hotkey: None,
@@ -152,6 +156,17 @@ pub fn update_check_enabled() -> bool {
 
 pub fn set_update_check_enabled(enabled: bool) {
     update(|s| s.update_check_on_startup = enabled);
+}
+
+pub fn auto_sync_roles_enabled() -> bool {
+    store()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .auto_sync_roles
+}
+
+pub fn set_auto_sync_roles_enabled(enabled: bool) {
+    update(|s| s.auto_sync_roles = enabled);
 }
 
 pub fn cycle_hotkey() -> Option<HotkeyConfig> {
