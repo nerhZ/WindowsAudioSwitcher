@@ -28,14 +28,13 @@ mod windows_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-        GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor,
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
-        DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HFONT, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+        InvalidateRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_WORDBREAK, FF_DONTCARE,
+        FW_NORMAL, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
@@ -47,16 +46,15 @@ mod windows_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadCursorW, RegisterClassExW,
-        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
-        GWLP_USERDATA, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
-        WM_KEYUP, WM_PAINT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_CAPTION, WS_EX_TOPMOST,
-        WS_POPUP, WS_SYSMENU,
+        GetMessageW, GetWindowLongPtrW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
+        SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW,
+        MSG, SW_SHOW, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_PAINT,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_CAPTION, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
     };
 
     use super::CaptureResult;
     use crate::settings::{
-        HotkeyConfig, MOD_ALT_BIT, MOD_CTRL_BIT, MOD_SHIFT_BIT, MOD_WIN_BIT,
+        modifier_names, HotkeyConfig, MOD_ALT_BIT, MOD_CTRL_BIT, MOD_SHIFT_BIT, MOD_WIN_BIT,
     };
 
     const DIALOG_CLASS: PCWSTR = w!("WindowsAudioSwitcherHotkeyWnd");
@@ -118,65 +116,63 @@ mod windows_impl {
         ok.is_ok() && value == 0
     }
 
+    const MODIFIER_VKS: [(u16, u32); 11] = [
+        (VK_CONTROL.0, MOD_CTRL_BIT),
+        (VK_LCONTROL.0, MOD_CTRL_BIT),
+        (VK_RCONTROL.0, MOD_CTRL_BIT),
+        (VK_MENU.0, MOD_ALT_BIT),
+        (VK_LMENU.0, MOD_ALT_BIT),
+        (VK_RMENU.0, MOD_ALT_BIT),
+        (VK_SHIFT.0, MOD_SHIFT_BIT),
+        (VK_LSHIFT.0, MOD_SHIFT_BIT),
+        (VK_RSHIFT.0, MOD_SHIFT_BIT),
+        (VK_LWIN.0, MOD_WIN_BIT),
+        (VK_RWIN.0, MOD_WIN_BIT),
+    ];
+
     fn current_modifiers() -> u32 {
-        let down = |vk: u16| unsafe { GetKeyState(vk as i32) < 0 };
-        let mut mods = 0u32;
-        if down(VK_CONTROL.0) || down(VK_LCONTROL.0) || down(VK_RCONTROL.0) {
-            mods |= MOD_CTRL_BIT;
-        }
-        if down(VK_MENU.0) || down(VK_LMENU.0) || down(VK_RMENU.0) {
-            mods |= MOD_ALT_BIT;
-        }
-        if down(VK_SHIFT.0) || down(VK_LSHIFT.0) || down(VK_RSHIFT.0) {
-            mods |= MOD_SHIFT_BIT;
-        }
-        if down(VK_LWIN.0) || down(VK_RWIN.0) {
-            mods |= MOD_WIN_BIT;
-        }
-        mods
+        MODIFIER_VKS
+            .iter()
+            .filter(|(vk, _)| unsafe { GetKeyState(*vk as i32) < 0 })
+            .fold(0, |acc, (_, bit)| acc | bit)
     }
 
     fn is_modifier_vk(vk: u32) -> bool {
-        matches!(
-            vk as u16,
-            x if x == VK_CONTROL.0
-                || x == VK_LCONTROL.0
-                || x == VK_RCONTROL.0
-                || x == VK_MENU.0
-                || x == VK_LMENU.0
-                || x == VK_RMENU.0
-                || x == VK_SHIFT.0
-                || x == VK_LSHIFT.0
-                || x == VK_RSHIFT.0
-                || x == VK_LWIN.0
-                || x == VK_RWIN.0
-        )
+        MODIFIER_VKS.iter().any(|(mod_vk, _)| *mod_vk as u32 == vk)
     }
 
-    /// Keys safe to bind even without a modifier (F1–F24, Pause, ScrollLock, media).
+    /// Keys safe to bind even without a modifier (F1-F24, Pause, ScrollLock, media).
     fn allowed_without_modifier(vk: u32) -> bool {
         matches!(vk, 0x70..=0x87 | 0x13 | 0x91 | 0xAD..=0xB3)
     }
 
     fn modifier_preview(mods: u32) -> String {
-        let mut parts = Vec::new();
-        if (mods & MOD_CTRL_BIT) != 0 {
-            parts.push("Ctrl");
-        }
-        if (mods & MOD_ALT_BIT) != 0 {
-            parts.push("Alt");
-        }
-        if (mods & MOD_SHIFT_BIT) != 0 {
-            parts.push("Shift");
-        }
-        if (mods & MOD_WIN_BIT) != 0 {
-            parts.push("Win");
-        }
+        let parts = modifier_names(mods);
         if parts.is_empty() {
             "Press a key combination...".to_string()
         } else {
             format!("{} + ...", parts.join("+"))
         }
+    }
+
+    unsafe fn finish(hwnd: HWND, state: &mut DialogState, result: CaptureResult) -> LRESULT {
+        state.result = result;
+        state.done.store(true, Ordering::Release);
+        let _ = DestroyWindow(hwnd);
+        LRESULT(0)
+    }
+
+    unsafe fn draw_centered(
+        hdc: windows::Win32::Graphics::Gdi::HDC,
+        font: HFONT,
+        color: COLORREF,
+        mut rect: RECT,
+        text: &str,
+    ) {
+        SelectObject(hdc, font.into());
+        SetTextColor(hdc, color);
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        DrawTextW(hdc, &mut wide, &mut rect, DT_CENTER | DT_WORDBREAK);
     }
 
     unsafe extern "system" fn dlg_proc(
@@ -203,38 +199,22 @@ mod windows_impl {
                 let mods = current_modifiers();
 
                 if vk == VK_ESCAPE.0 as u32 && mods == 0 {
-                    state.result = CaptureResult::Cancelled;
-                    state.done.store(true, Ordering::Release);
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
+                    return finish(hwnd, state, CaptureResult::Cancelled);
                 }
-
                 if (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32) && mods == 0 {
-                    state.result = CaptureResult::Cleared;
-                    state.done.store(true, Ordering::Release);
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
+                    return finish(hwnd, state, CaptureResult::Cleared);
                 }
-
                 if is_modifier_vk(vk) {
                     state.preview = modifier_preview(mods);
                     let _ = InvalidateRect(Some(hwnd), None, true);
                     return LRESULT(0);
                 }
-
                 if mods == 0 && !allowed_without_modifier(vk) {
                     state.preview = "Include Ctrl, Alt, Shift, Win (or use F1-F24)".to_string();
                     let _ = InvalidateRect(Some(hwnd), None, true);
                     return LRESULT(0);
                 }
-
-                state.result = CaptureResult::Set(HotkeyConfig {
-                    modifiers: mods,
-                    vk,
-                });
-                state.done.store(true, Ordering::Release);
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
+                finish(hwnd, state, CaptureResult::Set(HotkeyConfig { modifiers: mods, vk }))
             }
             WM_KEYUP | WM_SYSKEYUP => {
                 state.preview = modifier_preview(current_modifiers());
@@ -256,45 +236,33 @@ mod windows_impl {
                 let brush = CreateSolidBrush(bg_color);
                 FillRect(hdc, &rc, brush);
                 let _ = DeleteObject(brush.into());
-
                 SetBkMode(hdc, TRANSPARENT);
 
                 let old_font = SelectObject(hdc, state.title_font.into());
-                SetTextColor(hdc, fg_color);
-                let mut r_main = RECT {
-                    left: 16,
-                    top: 28,
-                    right: rc.right - 16,
-                    bottom: 78,
-                };
-                let mut main_w: Vec<u16> = state.preview.encode_utf16().collect();
-                DrawTextW(hdc, &mut main_w, &mut r_main, DT_CENTER | DT_WORDBREAK);
-
-                SelectObject(hdc, state.body_font.into());
-                SetTextColor(hdc, muted_color);
+                draw_centered(
+                    hdc,
+                    state.title_font,
+                    fg_color,
+                    RECT { left: 16, top: 28, right: rc.right - 16, bottom: 78 },
+                    &state.preview,
+                );
                 let hint = format!(
                     "Current: {}\nBackspace to clear  •  Esc to cancel",
                     state.current_label
                 );
-                let mut r_hint = RECT {
-                    left: 16,
-                    top: 84,
-                    right: rc.right - 16,
-                    bottom: rc.bottom - 12,
-                };
-                let mut hint_w: Vec<u16> = hint.encode_utf16().collect();
-                DrawTextW(hdc, &mut hint_w, &mut r_hint, DT_CENTER | DT_WORDBREAK);
+                draw_centered(
+                    hdc,
+                    state.body_font,
+                    muted_color,
+                    RECT { left: 16, top: 84, right: rc.right - 16, bottom: rc.bottom - 12 },
+                    &hint,
+                );
 
                 SelectObject(hdc, old_font);
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
-            WM_CLOSE => {
-                state.result = CaptureResult::Cancelled;
-                state.done.store(true, Ordering::Release);
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
-            }
+            WM_CLOSE => finish(hwnd, state, CaptureResult::Cancelled),
             WM_DESTROY => {
                 state.done.store(true, Ordering::Release);
                 LRESULT(0)
@@ -343,15 +311,7 @@ mod windows_impl {
         let _ = unsafe { RegisterClassExW(&wc) };
 
         // Center on the monitor containing the cursor.
-        let mut pt = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut pt) };
-        let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-        let mut mon = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let (x, y) = if unsafe { GetMonitorInfoW(hmon, &mut mon) }.as_bool() {
-            let w = mon.rcWork;
+        let (x, y) = if let Some((_, w)) = crate::tray::cursor_monitor_work_area() {
             (
                 w.left + ((w.right - w.left - WIN_W) / 2),
                 w.top + ((w.bottom - w.top - WIN_H) / 2),

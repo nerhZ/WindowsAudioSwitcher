@@ -16,6 +16,19 @@ pub const MOD_CTRL_BIT: u32 = 0x0002;
 pub const MOD_SHIFT_BIT: u32 = 0x0004;
 pub const MOD_WIN_BIT: u32 = 0x0008;
 
+/// Return human-readable modifier names for a Win32 modifier bitmask.
+pub fn modifier_names(mods: u32) -> Vec<&'static str> {
+    [
+        (MOD_CTRL_BIT, "Ctrl"),
+        (MOD_ALT_BIT, "Alt"),
+        (MOD_SHIFT_BIT, "Shift"),
+        (MOD_WIN_BIT, "Win"),
+    ]
+    .into_iter()
+    .filter_map(|(bit, name)| ((mods & bit) != 0).then_some(name))
+    .collect()
+}
+
 /// Customizable global hotkey for cycling starred (or recent) audio devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyConfig {
@@ -28,19 +41,10 @@ pub struct HotkeyConfig {
 impl HotkeyConfig {
     /// Human-readable label such as `"Ctrl+Alt+A"` or `"F9"`.
     pub fn display_label(&self) -> String {
-        let mut parts: Vec<String> = Vec::with_capacity(5);
-        if (self.modifiers & MOD_CTRL_BIT) != 0 {
-            parts.push("Ctrl".to_string());
-        }
-        if (self.modifiers & MOD_ALT_BIT) != 0 {
-            parts.push("Alt".to_string());
-        }
-        if (self.modifiers & MOD_SHIFT_BIT) != 0 {
-            parts.push("Shift".to_string());
-        }
-        if (self.modifiers & MOD_WIN_BIT) != 0 {
-            parts.push("Win".to_string());
-        }
+        let mut parts: Vec<String> = modifier_names(self.modifiers)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         parts.push(vk_display_name(self.vk));
         parts.join("+")
     }
@@ -136,6 +140,11 @@ fn store() -> &'static Mutex<AppSettings> {
     SETTINGS.get_or_init(|| Mutex::new(load_from_disk()))
 }
 
+fn read<R>(f: impl FnOnce(&AppSettings) -> R) -> R {
+    let guard = store().lock().unwrap_or_else(|p| p.into_inner());
+    f(&guard)
+}
+
 fn update<R>(f: impl FnOnce(&mut AppSettings) -> R) -> R {
     let mut guard = store().lock().unwrap_or_else(|p| p.into_inner());
     let out = f(&mut guard);
@@ -144,14 +153,11 @@ fn update<R>(f: impl FnOnce(&mut AppSettings) -> R) -> R {
 }
 
 pub fn snapshot() -> AppSettings {
-    store().lock().unwrap_or_else(|p| p.into_inner()).clone()
+    read(Clone::clone)
 }
 
 pub fn update_check_enabled() -> bool {
-    store()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .update_check_on_startup
+    read(|s| s.update_check_on_startup)
 }
 
 pub fn set_update_check_enabled(enabled: bool) {
@@ -159,10 +165,7 @@ pub fn set_update_check_enabled(enabled: bool) {
 }
 
 pub fn auto_sync_roles_enabled() -> bool {
-    store()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .auto_sync_roles
+    read(|s| s.auto_sync_roles)
 }
 
 pub fn set_auto_sync_roles_enabled(enabled: bool) {
@@ -170,10 +173,7 @@ pub fn set_auto_sync_roles_enabled(enabled: bool) {
 }
 
 pub fn cycle_hotkey() -> Option<HotkeyConfig> {
-    store()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .cycle_hotkey
+    read(|s| s.cycle_hotkey)
 }
 
 pub fn set_cycle_hotkey(hotkey: Option<HotkeyConfig>) {
@@ -245,6 +245,18 @@ pub fn is_hidden(settings: &AppSettings, device_id: &str) -> bool {
         .any(|h| h.id.eq_ignore_ascii_case(device_id))
 }
 
+fn cycle_next(list: &[&str], current: Option<&str>) -> Option<String> {
+    if list.len() < 2 {
+        return None;
+    }
+    if let Some(cur) = current {
+        if let Some(pos) = list.iter().position(|id| id.eq_ignore_ascii_case(cur)) {
+            return Some(list[(pos + 1) % list.len()].to_string());
+        }
+    }
+    Some(list[0].to_string())
+}
+
 /// Pick the next device ID to switch to when the user triggers the cycler
 /// (global hotkey or middle-click).
 ///
@@ -266,21 +278,12 @@ pub fn pick_next_cycle_target(
             active_ids
                 .iter()
                 .find(|id| id.eq_ignore_ascii_case(star))
-                .map(|id| id.as_str())
+                .map(String::as_str)
         })
         .collect();
 
-    if active_starred.len() >= 2 {
-        if let Some(cur) = current_default_id {
-            if let Some(pos) = active_starred
-                .iter()
-                .position(|id| id.eq_ignore_ascii_case(cur))
-            {
-                let next = active_starred[(pos + 1) % active_starred.len()];
-                return Some(next.to_string());
-            }
-        }
-        return Some(active_starred[0].to_string());
+    if let Some(next) = cycle_next(&active_starred, current_default_id) {
+        return Some(next);
     }
 
     // If exactly 1 active device is starred and it isn't the current default,
@@ -311,65 +314,62 @@ pub fn pick_next_cycle_target(
     let visible: Vec<&str> = active_ids
         .iter()
         .filter(|id| !is_hidden(settings, id))
-        .map(|id| id.as_str())
+        .map(String::as_str)
         .collect();
 
-    if visible.len() < 2 {
-        return None;
-    }
-    if let Some(cur) = current_default_id {
-        if let Some(pos) = visible.iter().position(|id| id.eq_ignore_ascii_case(cur)) {
-            return Some(visible[(pos + 1) % visible.len()].to_string());
-        }
-    }
-    Some(visible[0].to_string())
+    cycle_next(&visible, current_default_id)
 }
 
 /// Convert a Windows virtual-key code into a clean display name.
 pub fn vk_display_name(vk: u32) -> String {
+    let static_name = match vk {
+        0x20 => Some("Space"),
+        0x09 => Some("Tab"),
+        0x0D => Some("Enter"),
+        0x13 => Some("Pause"),
+        0x21 => Some("PgUp"),
+        0x22 => Some("PgDn"),
+        0x23 => Some("End"),
+        0x24 => Some("Home"),
+        0x25 => Some("Left"),
+        0x26 => Some("Up"),
+        0x27 => Some("Right"),
+        0x28 => Some("Down"),
+        0x2D => Some("Ins"),
+        0x2E => Some("Del"),
+        0x6A => Some("Num*"),
+        0x6B => Some("Num+"),
+        0x6D => Some("Num-"),
+        0x6E => Some("Num."),
+        0x6F => Some("Num/"),
+        0x91 => Some("ScrollLock"),
+        0xAD => Some("VolumeMute"),
+        0xAE => Some("VolumeDown"),
+        0xAF => Some("VolumeUp"),
+        0xB0 => Some("MediaNext"),
+        0xB1 => Some("MediaPrev"),
+        0xB2 => Some("MediaStop"),
+        0xB3 => Some("MediaPlay"),
+        0xBA => Some(";"),
+        0xBB => Some("="),
+        0xBC => Some(","),
+        0xBD => Some("-"),
+        0xBE => Some("."),
+        0xBF => Some("/"),
+        0xC0 => Some("`"),
+        0xDB => Some("["),
+        0xDC => Some("\\"),
+        0xDD => Some("]"),
+        0xDE => Some("'"),
+        _ => None,
+    };
+    if let Some(name) = static_name {
+        return name.to_string();
+    }
     match vk {
-        0x30..=0x39 => ((vk as u8) as char).to_string(),
-        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x30..=0x39 | 0x41..=0x5A => ((vk as u8) as char).to_string(),
         0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
         0x60..=0x69 => format!("Num{}", vk - 0x60),
-        0x20 => "Space".to_string(),
-        0x09 => "Tab".to_string(),
-        0x0D => "Enter".to_string(),
-        0x21 => "PgUp".to_string(),
-        0x22 => "PgDn".to_string(),
-        0x23 => "End".to_string(),
-        0x24 => "Home".to_string(),
-        0x25 => "Left".to_string(),
-        0x26 => "Up".to_string(),
-        0x27 => "Right".to_string(),
-        0x28 => "Down".to_string(),
-        0x2D => "Ins".to_string(),
-        0x2E => "Del".to_string(),
-        0xBA => ";".to_string(),
-        0xBB => "=".to_string(),
-        0xBC => ",".to_string(),
-        0xBD => "-".to_string(),
-        0xBE => ".".to_string(),
-        0xBF => "/".to_string(),
-        0xC0 => "`".to_string(),
-        0xDB => "[".to_string(),
-        0xDC => "\\".to_string(),
-        0xDD => "]".to_string(),
-        0xDE => "'".to_string(),
-        0x6A => "Num*".to_string(),
-        0x6B => "Num+".to_string(),
-        0x6D => "Num-".to_string(),
-        0x6E => "Num.".to_string(),
-        0x6F => "Num/".to_string(),
-        0x13 => "Pause".to_string(),
-        0x91 => "ScrollLock".to_string(),
-        0xAD => "VolumeMute".to_string(),
-        0xAE => "VolumeDown".to_string(),
-        0xAF => "VolumeUp".to_string(),
-        0xB0 => "MediaNext".to_string(),
-        0xB1 => "MediaPrev".to_string(),
-        0xB2 => "MediaStop".to_string(),
-        0xB3 => "MediaPlay".to_string(),
         other => {
             #[cfg(target_os = "windows")]
             {

@@ -40,17 +40,11 @@ pub fn log_line(message: &str) {
         let _ = std::fs::rename(&file, dir.join("app.log.old"));
     }
 
-    let opened = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&file)
-        .or_else(|_| {
-            let _ = std::fs::create_dir_all(dir);
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&file)
-        });
+    let open = || std::fs::OpenOptions::new().create(true).append(true).open(&file);
+    let opened = open().or_else(|_| {
+        let _ = std::fs::create_dir_all(dir);
+        open()
+    });
 
     if let Ok(mut f) = opened {
         let _ = writeln!(f, "{} {message}", local_timestamp());

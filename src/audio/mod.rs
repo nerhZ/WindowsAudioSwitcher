@@ -45,7 +45,7 @@ impl AudioEngine {
         Err("Windows Audio Switcher requires Windows".to_string())
     }
 
-    pub fn default_device_name(&self) -> Option<String> {
+    pub fn default_device_info(&self) -> Option<(String, String)> {
         None
     }
 
@@ -175,11 +175,7 @@ mod windows_impl {
 
     impl Drop for AudioEngine {
         fn drop(&mut self) {
-            if let Some(client) = self.notification_client.take() {
-                unsafe {
-                    let _ = self.enumerator.UnregisterEndpointNotificationCallback(&client);
-                }
-            }
+            self.unregister_callback();
         }
     }
 
@@ -192,17 +188,21 @@ mod windows_impl {
             })
         }
 
+        fn unregister_callback(&mut self) {
+            if let Some(client) = self.notification_client.take() {
+                unsafe {
+                    let _ = self.enumerator.UnregisterEndpointNotificationCallback(&client);
+                }
+            }
+        }
+
         /// Register an STA notification callback (used to refresh the tray
         /// tooltip when the default render device changes externally).
         pub fn register_change_callback(
             &mut self,
             on_change: impl Fn() + Send + Sync + 'static,
         ) -> Result<(), String> {
-            if let Some(prev) = self.notification_client.take() {
-                unsafe {
-                    let _ = self.enumerator.UnregisterEndpointNotificationCallback(&prev);
-                }
-            }
+            self.unregister_callback();
             let client: IMMNotificationClient = TooltipNotificationClient {
                 on_change: Box::new(on_change),
             }
@@ -216,11 +216,12 @@ mod windows_impl {
             Ok(())
         }
 
-        /// Fast lookup of the current default render device's friendly name.
-        pub fn default_device_name(&self) -> Option<String> {
+        /// Fast lookup of the current default render device's `(id, friendly_name)`.
+        pub fn default_device_info(&self) -> Option<(String, String)> {
             let device =
                 unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
-            friendly_name(&device).ok()
+            let id = device_id(&device).ok()?;
+            Some((id, friendly_name(&device)))
         }
 
         /// If the three render roles currently point at different endpoints,
@@ -229,24 +230,42 @@ mod windows_impl {
         pub fn split_role_target(&self) -> Option<String> {
             let defaults = current_defaults(&self.enumerator);
             let target = defaults.multimedia.as_deref().or(defaults.console.as_deref())?;
-            let all_match = is_id(&defaults.console, target)
-                && is_id(&defaults.multimedia, target)
-                && is_id(&defaults.communications, target);
-            if all_match {
-                None
-            } else {
-                Some(target.to_string())
-            }
+            (!defaults.all_match(target)).then(|| target.to_string())
         }
 
         pub fn list_devices(&self) -> Result<Vec<AudioDevice>, String> {
-            list_devices_with(&self.enumerator)
+            let collection =
+                unsafe { self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+                    .map_err(|err| format!("EnumAudioEndpoints: {err}"))?;
+            let count =
+                unsafe { collection.GetCount() }.map_err(|err| format!("GetCount: {err}"))?;
+
+            let defaults = current_defaults(&self.enumerator);
+
+            let mut devices = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let device = unsafe { collection.Item(index) }
+                    .map_err(|err| format!("IMMDeviceCollection::Item({index}): {err}"))?;
+                let id = device_id(&device)?;
+                devices.push(AudioDevice {
+                    is_default_console: is_id(&defaults.console, &id),
+                    is_default_multimedia: is_id(&defaults.multimedia, &id),
+                    is_default_communications: is_id(&defaults.communications, &id),
+                    id,
+                    name: friendly_name(&device),
+                });
+            }
+            Ok(devices)
         }
 
         pub fn set_default(&self, device_id: &str) -> Result<(), String> {
             policyconfig::set_default_for_all_roles(device_id)
                 .map_err(|err| format!("IPolicyConfig::SetDefaultEndpoint: {err}"))?;
-            verify_all_roles(&self.enumerator, device_id)
+            if current_defaults(&self.enumerator).all_match(device_id) {
+                Ok(())
+            } else {
+                Err("default endpoint roles diverged after switching".to_string())
+            }
         }
     }
 
@@ -283,12 +302,13 @@ mod windows_impl {
         Ok(raw.to_rust_string())
     }
 
-    fn friendly_name(device: &IMMDevice) -> Result<String, String> {
-        let store = unsafe { device.OpenPropertyStore(STGM_READ) }
-            .map_err(|err| format!("IMMDevice::OpenPropertyStore: {err}"))?;
-        let value = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }
-            .map_err(|err| format!("IPropertyStore::GetValue(FriendlyName): {err}"))?;
-        Ok(value.to_string())
+    fn friendly_name(device: &IMMDevice) -> String {
+        let read = || -> windows::core::Result<String> {
+            let store = unsafe { device.OpenPropertyStore(STGM_READ) }?;
+            let value = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }?;
+            Ok(value.to_string())
+        };
+        read().unwrap_or_else(|_| "(unnamed device)".to_string())
     }
 
     fn is_id(current: &Option<String>, id: &str) -> bool {
@@ -304,11 +324,18 @@ mod windows_impl {
         communications: Option<String>,
     }
 
+    impl RoleDefaults {
+        fn all_match(&self, id: &str) -> bool {
+            is_id(&self.console, id)
+                && is_id(&self.multimedia, id)
+                && is_id(&self.communications, id)
+        }
+    }
+
     fn current_defaults(enumerator: &IMMDeviceEnumerator) -> RoleDefaults {
         fn one(enumerator: &IMMDeviceEnumerator, role: ERole) -> Option<String> {
             let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) }.ok()?;
-            let raw = CoTaskString(unsafe { device.GetId() }.ok()?);
-            Some(raw.to_rust_string())
+            device_id(&device).ok()
         }
         RoleDefaults {
             console: one(enumerator, eConsole),
@@ -317,56 +344,16 @@ mod windows_impl {
         }
     }
 
-    fn list_devices_with(enumerator: &IMMDeviceEnumerator) -> Result<Vec<AudioDevice>, String> {
-        let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
-            .map_err(|err| format!("EnumAudioEndpoints: {err}"))?;
-        let count = unsafe { collection.GetCount() }.map_err(|err| format!("GetCount: {err}"))?;
-
-        let defaults = current_defaults(enumerator);
-
-        let mut devices = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let device = unsafe { collection.Item(index) }
-                .map_err(|err| format!("IMMDeviceCollection::Item({index}): {err}"))?;
-            let id = device_id(&device)?;
-            let name = friendly_name(&device).unwrap_or_else(|_| "(unnamed device)".to_string());
-            devices.push(AudioDevice {
-                is_default_console: is_id(&defaults.console, &id),
-                is_default_multimedia: is_id(&defaults.multimedia, &id),
-                is_default_communications: is_id(&defaults.communications, &id),
-                id,
-                name,
-            });
-        }
-        Ok(devices)
-    }
-
-    fn verify_all_roles(enumerator: &IMMDeviceEnumerator, device_id: &str) -> Result<(), String> {
-        let actual = current_defaults(enumerator);
-        if is_id(&actual.console, device_id)
-            && is_id(&actual.multimedia, device_id)
-            && is_id(&actual.communications, device_id)
-        {
-            Ok(())
-        } else {
-            Err("default endpoint roles diverged after switching".to_string())
-        }
-    }
-
     /// One-shot enumeration helper (initializes COM if needed).
     pub fn list_devices() -> Result<Vec<AudioDevice>, String> {
         let _com = ComGuard::new()?;
-        let enumerator = create_enumerator()?;
-        list_devices_with(&enumerator)
+        AudioEngine::new()?.list_devices()
     }
 
     /// One-shot role switch helper (initializes COM if needed).
     pub fn set_default(device_id: &str) -> Result<(), String> {
         let _com = ComGuard::new()?;
-        let enumerator = create_enumerator()?;
-        policyconfig::set_default_for_all_roles(device_id)
-            .map_err(|err| format!("IPolicyConfig::SetDefaultEndpoint: {err}"))?;
-        verify_all_roles(&enumerator, device_id)
+        AudioEngine::new()?.set_default(device_id)
     }
 }
 

@@ -111,10 +111,10 @@ mod windows_impl {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_QUERY_VALUE, KEY_SET_VALUE,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SAM_FLAGS,
     };
     use windows::Win32::System::TaskScheduler::{
-        ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE,
+        IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE,
         TASK_LOGON_INTERACTIVE_TOKEN,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -200,15 +200,18 @@ mod windows_impl {
         Ok(path.to_string_lossy().into_owned())
     }
 
+    fn get_enabled_task() -> Option<IRegisteredTask> {
+        let folder = root_task_folder().ok()?;
+        let task = unsafe { folder.GetTask(&BSTR::from(TASK_NAME)) }.ok()?;
+        unsafe { task.Enabled() }
+            .ok()?
+            .as_bool()
+            .then_some(task)
+    }
+
     /// True if the Scheduled Task exists and is enabled.
     pub fn is_enabled() -> bool {
-        let Ok(folder) = root_task_folder() else {
-            return false;
-        };
-        let Ok(task) = (unsafe { folder.GetTask(&BSTR::from(TASK_NAME)) }) else {
-            return false;
-        };
-        unsafe { task.Enabled() }.map(|b| b.as_bool()).unwrap_or(false)
+        get_enabled_task().is_some()
     }
 
     /// Register (or update) the per-user Logon Scheduled Task and clean up any
@@ -274,15 +277,9 @@ mod windows_impl {
         }
 
         // Refresh path if task exists, is enabled, and points somewhere else.
-        let Ok(folder) = root_task_folder() else {
+        let Some(task) = get_enabled_task() else {
             return;
         };
-        let Ok(task) = (unsafe { folder.GetTask(&BSTR::from(TASK_NAME)) }) else {
-            return;
-        };
-        if !unsafe { task.Enabled() }.map(|b| b.as_bool()).unwrap_or(false) {
-            return;
-        }
         let Ok(exe) = current_exe_string() else {
             return;
         };
@@ -299,50 +296,31 @@ mod windows_impl {
         }
     }
 
+    fn open_hkcu(subkey: PCWSTR, access: REG_SAM_FLAGS) -> Option<RegKeyGuard> {
+        let mut hkey = HKEY::default();
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), access, &mut hkey) };
+        (status == ERROR_SUCCESS).then_some(RegKeyGuard(hkey))
+    }
+
     /// Returns `Some(true)` if the legacy `HKCU\...\Run` value exists and is
     /// approved/enabled, `Some(false)` if it exists but was disabled in Task
     /// Manager (`StartupApproved\Run`), or `None` if absent.
     fn check_legacy_run_entry() -> Option<bool> {
-        let mut hkey = HKEY::default();
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                LEGACY_RUN_KEY,
-                Some(0),
-                KEY_QUERY_VALUE,
-                &mut hkey,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return None;
-        }
-        let _guard = RegKeyGuard(hkey);
-
+        let hkey = open_hkcu(LEGACY_RUN_KEY, KEY_QUERY_VALUE)?;
         let exists = unsafe {
-            RegQueryValueExW(hkey, LEGACY_VALUE_NAME, None, None, None, None)
+            RegQueryValueExW(hkey.0, LEGACY_VALUE_NAME, None, None, None, None)
         } == ERROR_SUCCESS;
         if !exists {
             return None;
         }
 
         // Check Task Manager's StartupApproved\Run binary flag (first byte odd = disabled).
-        let mut approved_key = HKEY::default();
-        if unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                LEGACY_APPROVED_KEY,
-                Some(0),
-                KEY_QUERY_VALUE,
-                &mut approved_key,
-            )
-        } == ERROR_SUCCESS
-        {
-            let _approved_guard = RegKeyGuard(approved_key);
+        if let Some(approved) = open_hkcu(LEGACY_APPROVED_KEY, KEY_QUERY_VALUE) {
             let mut data = [0u8; 16];
             let mut size = data.len() as u32;
             if unsafe {
                 RegQueryValueExW(
-                    approved_key,
+                    approved.0,
                     LEGACY_VALUE_NAME,
                     None,
                     None,
@@ -362,19 +340,8 @@ mod windows_impl {
 
     fn remove_legacy_run_entry() {
         for subkey in [LEGACY_RUN_KEY, LEGACY_APPROVED_KEY] {
-            let mut hkey = HKEY::default();
-            if unsafe {
-                RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
-                    subkey,
-                    Some(0),
-                    KEY_SET_VALUE,
-                    &mut hkey,
-                )
-            } == ERROR_SUCCESS
-            {
-                let _guard = RegKeyGuard(hkey);
-                let res = unsafe { RegDeleteValueW(hkey, LEGACY_VALUE_NAME) };
+            if let Some(hkey) = open_hkcu(subkey, KEY_SET_VALUE) {
+                let res = unsafe { RegDeleteValueW(hkey.0, LEGACY_VALUE_NAME) };
                 if res != ERROR_SUCCESS && res != ERROR_FILE_NOT_FOUND {
                     log_line(&format!("autostart: failed to clean legacy Run value: {res:?}"));
                 }

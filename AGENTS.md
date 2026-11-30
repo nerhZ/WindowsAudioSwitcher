@@ -2,12 +2,12 @@
 
 Pure-Rust native Win32 tray app. Switches every Windows audio default role
 (Console / Multimedia / Communications) at once. No webview, no JS runtime, no
-main window — just a hidden Win32 tray window, an on-demand native context menu,
+main window - just a hidden Win32 tray window, an on-demand native context menu,
 and a tiny native modal prompt for binding the cycle hotkey.
 
 ## Commands (run from repo root)
 - Build / lint: `cargo build`, `cargo build --release`, `cargo clippy`
-- Tests: `cargo test` (safe to run anytime — the real audio-switching test is
+- Tests: `cargo test` (safe to run anytime - the real audio-switching test is
   `#[ignore]` and only runs with `cargo test -- --ignored`).
 - Release bundle: `scripts/build.ps1` (builds `--release`, packages via NSIS
   `installer/installer.nsi`, and signs with `tools/signer` using
@@ -28,7 +28,7 @@ platforms (`main.rs`, `tray.rs`, `hotkey.rs`, `audio/mod.rs`, `autostart.rs`,
   (`{ modifiers, vk }`).
 
 ## Architecture (single STA main thread, 0 idle wakeups)
-- `src/tray.rs`: Hidden top-level Win32 window (`WindowsAudioSwitcherTrayWnd` —
+- `src/tray.rs`: Hidden top-level Win32 window (`WindowsAudioSwitcherTrayWnd` -
   NOT `HWND_MESSAGE`, so it receives `TaskbarCreated` and `WM_SETTINGCHANGE`
   broadcasts). Handles `Shell_NotifyIconW`, retries registration on early logon
   before Explorer starts, refreshes menu themes live on `ImmersiveColorSet`,

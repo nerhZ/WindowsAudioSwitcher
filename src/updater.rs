@@ -85,22 +85,20 @@ pub fn cleanup_temp_installers() {
     }
 }
 
+fn decode_b64_utf8(input: &str, label: &str) -> Result<String, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(input.trim())
+        .map_err(|err| format!("invalid base64 {label}: {err}"))?;
+    String::from_utf8(bytes).map_err(|err| format!("invalid UTF-8 {label}: {err}"))
+}
+
 /// Verify `data` against a base64-encoded minisign signature and public key.
 pub fn verify_signature(data: &[u8], b64_signature: &str, b64_pubkey: &str) -> Result<(), String> {
-    let engine = base64::engine::general_purpose::STANDARD;
-
-    let pk_bytes = engine
-        .decode(b64_pubkey.trim())
-        .map_err(|err| format!("invalid base64 pubkey: {err}"))?;
-    let pk_str = String::from_utf8(pk_bytes).map_err(|err| format!("invalid UTF-8 pubkey: {err}"))?;
+    let pk_str = decode_b64_utf8(b64_pubkey, "pubkey")?;
     let public_key =
         PublicKey::decode(&pk_str).map_err(|err| format!("invalid minisign pubkey: {err}"))?;
 
-    let sig_bytes = engine
-        .decode(b64_signature.trim())
-        .map_err(|err| format!("invalid base64 signature: {err}"))?;
-    let sig_str =
-        String::from_utf8(sig_bytes).map_err(|err| format!("invalid UTF-8 signature: {err}"))?;
+    let sig_str = decode_b64_utf8(b64_signature, "signature")?;
     let signature =
         Signature::decode(&sig_str).map_err(|err| format!("invalid minisign signature: {err}"))?;
 
@@ -129,6 +127,23 @@ pub fn is_local_cargo_build() -> bool {
     lower.contains("\\target\\debug\\") || lower.contains("\\target\\release\\")
 }
 
+#[cfg(target_os = "windows")]
+fn run_check(retry: bool) -> Result<Option<String>, String> {
+    let manifest_bytes = match windows_http::https_get(MANIFEST_URL, MAX_MANIFEST_BYTES) {
+        Ok(bytes) => bytes,
+        Err(first_err) if retry => {
+            log_line(&format!(
+                "update: initial check failed ({first_err}); retrying in {}s",
+                RETRY_DELAY.as_secs()
+            ));
+            std::thread::sleep(RETRY_DELAY);
+            windows_http::https_get(MANIFEST_URL, MAX_MANIFEST_BYTES)?
+        }
+        Err(err) => return Err(err),
+    };
+    apply_if_newer(&manifest_bytes)
+}
+
 /// Spawn a one-shot background thread to check for updates after a short boot
 /// delay (so logon isn't slowed and Wi-Fi has time to connect). When an update
 /// is verified and launched, invokes `request_exit` so the tray app exits
@@ -149,41 +164,21 @@ pub fn spawn_update_check(request_exit: impl FnOnce() + Send + 'static) {
             .name("updater".to_string())
             .spawn(move || {
                 std::thread::sleep(STARTUP_DELAY);
-                if !update_check_enabled() {
-                    return;
-                }
-                if CHECK_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+                if !update_check_enabled() || CHECK_IN_PROGRESS.swap(true, Ordering::SeqCst) {
                     return;
                 }
                 let _guard = ResetCheckGuard;
 
                 log_line("update: checking for updates");
-                let manifest_bytes = match windows_http::https_get(MANIFEST_URL, MAX_MANIFEST_BYTES)
-                {
-                    Ok(bytes) => bytes,
-                    Err(first_err) => {
-                        log_line(&format!(
-                            "update: initial check failed ({first_err}); retrying in {}s",
-                            RETRY_DELAY.as_secs()
-                        ));
-                        std::thread::sleep(RETRY_DELAY);
-                        match windows_http::https_get(MANIFEST_URL, MAX_MANIFEST_BYTES) {
-                            Ok(bytes) => bytes,
-                            Err(err) => {
-                                log_line(&format!("update: check failed: {err}"));
-                                return;
-                            }
-                        }
-                    }
-                };
-
-                match apply_if_newer(&manifest_bytes) {
+                match run_check(true) {
                     Ok(Some(version)) => {
-                        log_line(&format!("update: v{version} installer launched; exiting to apply"));
+                        log_line(&format!(
+                            "update: v{version} installer launched; exiting to apply"
+                        ));
                         request_exit();
                     }
                     Ok(None) => log_line("update: up to date"),
-                    Err(err) => log_line(&format!("update: failed: {err}")),
+                    Err(err) => log_line(&format!("update: check failed: {err}")),
                 }
             })
             .ok();
@@ -216,17 +211,7 @@ pub fn spawn_manual_check(
             .spawn(move || {
                 let _guard = ResetCheckGuard;
                 log_line("update: manual check triggered");
-                let manifest_bytes = match windows_http::https_get(MANIFEST_URL, MAX_MANIFEST_BYTES)
-                {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        log_line(&format!("update: manual check failed: {err}"));
-                        on_result(ManualCheckResult::Failed(err));
-                        return;
-                    }
-                };
-
-                match apply_if_newer(&manifest_bytes) {
+                match run_check(false) {
                     Ok(Some(version)) => {
                         log_line(&format!(
                             "update: v{version} installer launched; exiting to apply"
@@ -323,6 +308,16 @@ mod windows_http {
 
     struct HInternet(*mut c_void);
 
+    impl HInternet {
+        fn check(raw: *mut c_void, op: &str) -> Result<Self, String> {
+            if raw.is_null() {
+                Err(format!("{op}: {}", windows::core::Error::from_thread()))
+            } else {
+                Ok(Self(raw))
+            }
+        }
+    }
+
     impl Drop for HInternet {
         fn drop(&mut self) {
             if !self.0.is_null() {
@@ -334,10 +329,6 @@ mod windows_http {
     }
 
     pub fn https_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-        if !url.starts_with("https://") {
-            return Err("refusing non-HTTPS update URL".to_string());
-        }
-
         let wide_url: Vec<u16> = url.encode_utf16().collect();
         let mut host_buf = [0u16; 256];
         let mut path_buf = [0u16; 2048];
@@ -371,49 +362,39 @@ mod windows_http {
         }
         full_path.push(0);
 
-        let session = HInternet(unsafe {
-            WinHttpOpen(
-                w!("WindowsAudioSwitcher"),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            )
-        });
-        if session.0.is_null() {
-            return Err(format!(
-                "WinHttpOpen: {}",
-                windows::core::Error::from_thread()
-            ));
-        }
+        let session = HInternet::check(
+            unsafe {
+                WinHttpOpen(
+                    w!("WindowsAudioSwitcher"),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    0,
+                )
+            },
+            "WinHttpOpen",
+        )?;
         let _ = unsafe { WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000) };
 
-        let connect =
-            HInternet(unsafe { WinHttpConnect(session.0, PCWSTR(host.as_ptr()), parts.nPort, 0) });
-        if connect.0.is_null() {
-            return Err(format!(
-                "WinHttpConnect: {}",
-                windows::core::Error::from_thread()
-            ));
-        }
+        let connect = HInternet::check(
+            unsafe { WinHttpConnect(session.0, PCWSTR(host.as_ptr()), parts.nPort, 0) },
+            "WinHttpConnect",
+        )?;
 
-        let request = HInternet(unsafe {
-            WinHttpOpenRequest(
-                connect.0,
-                w!("GET"),
-                PCWSTR(full_path.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                std::ptr::null(),
-                WINHTTP_FLAG_SECURE,
-            )
-        });
-        if request.0.is_null() {
-            return Err(format!(
-                "WinHttpOpenRequest: {}",
-                windows::core::Error::from_thread()
-            ));
-        }
+        let request = HInternet::check(
+            unsafe {
+                WinHttpOpenRequest(
+                    connect.0,
+                    w!("GET"),
+                    PCWSTR(full_path.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    std::ptr::null(),
+                    WINHTTP_FLAG_SECURE,
+                )
+            },
+            "WinHttpOpenRequest",
+        )?;
 
         unsafe { WinHttpSendRequest(request.0, None, None, 0, 0, 0) }
             .map_err(|err| format!("WinHttpSendRequest: {err}"))?;

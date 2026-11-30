@@ -1,11 +1,8 @@
 # Windows Audio Switcher
 
-A pure-Rust native Win32 tray app that sets any audio device as the default for
-Console, Multimedia, and Communications all at once - so Discord, games, and
-the rest of Windows follow the same device instead of splitting across outputs.
+A pure-Rust native Win32 tray app that makes Windows switch every audio default role (Console, Multimedia, and Communications) together automatically. Just keep it running in the background and your regular Windows audio switcher (taskbar volume flyout, Sound Settings, or Bluetooth auto-connect) will switch all roles at once so Discord, games, and Windows never split across outputs - no need to even touch the tray icon.
 
-Left or right click the tray icon, pick a device, done. Installed copies
-auto-update from GitHub Releases.
+Prefer a faster switch? Left or right click the tray icon, middle-click to toggle, or bind a custom global hotkey to cycle through your starred devices. Installed copies auto-update from GitHub Releases.
 
 ![Image of running application, with tray context menu](screenshots/image_1.png)
 

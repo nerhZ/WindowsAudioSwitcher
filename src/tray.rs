@@ -11,6 +11,8 @@
 
 #[cfg(target_os = "windows")]
 pub use windows_impl::run;
+#[cfg(target_os = "windows")]
+pub(crate) use windows_impl::cursor_monitor_work_area;
 
 #[cfg(not(target_os = "windows"))]
 pub fn run() -> Result<(), String> {
@@ -23,7 +25,7 @@ mod windows_impl {
     use std::time::{Duration, Instant};
 
     use windows::core::{w, PCSTR, PCWSTR};
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
@@ -41,12 +43,12 @@ mod windows_impl {
         DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
         GetWindowLongPtrW, KillTimer, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
         RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenuEx,
-        TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
-        MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON,
-        SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY,
-        WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR,
+        MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+        MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WM_APP, WM_CLOSE, WM_CREATE,
+        WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
+        WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     use crate::audio::{AudioDevice, AudioEngine, ComGuard};
@@ -56,7 +58,7 @@ mod windows_impl {
     use crate::settings::{self, HotkeyConfig};
     use crate::updater::{self, ManualCheckResult};
 
-    /// Window class name — also used by the NSIS installer to send `WM_CLOSE`
+    /// Window class name - also used by the NSIS installer to send `WM_CLOSE`
     /// to a running instance before updating.
     const WINDOW_CLASS: PCWSTR = w!("WindowsAudioSwitcherTrayWnd");
     const APP_TITLE: PCWSTR = w!("Windows Audio Switcher");
@@ -163,15 +165,31 @@ mod windows_impl {
             }
         }
 
+        fn record_active_default(&mut self, id: &str) {
+            if let Some(prev) = &self.last_known_default_id {
+                if !prev.eq_ignore_ascii_case(id) {
+                    self.previous_device_id = Some(prev.clone());
+                }
+            }
+            self.last_known_default_id = Some(id.to_string());
+        }
+
         fn refresh_tooltip(&mut self) {
-            let active_name = self
+            let active = self
                 .audio
                 .as_ref()
-                .and_then(|engine| engine.default_device_name());
+                .and_then(|engine| engine.default_device_info());
 
-            let next_tip = match active_name {
-                Some(name) if !name.is_empty() => format!("{name}\nWindows Audio Switcher"),
-                _ => "Windows Audio Switcher".to_string(),
+            let next_tip = match active {
+                Some((id, name)) => {
+                    self.record_active_default(&id);
+                    if !name.is_empty() {
+                        format!("{name}\nWindows Audio Switcher")
+                    } else {
+                        "Windows Audio Switcher".to_string()
+                    }
+                }
+                None => "Windows Audio Switcher".to_string(),
             };
 
             if next_tip == self.tooltip {
@@ -209,7 +227,7 @@ mod windows_impl {
             self.last_auto_sync = Some((target_id.clone(), Instant::now()));
             match engine.set_default(&target_id) {
                 Ok(_) => {
-                    self.last_known_default_id = Some(target_id);
+                    self.record_active_default(&target_id);
                     log_line("audio: auto-synced split roles");
                     self.refresh_tooltip();
                 }
@@ -260,7 +278,7 @@ mod windows_impl {
                         self.show_balloon(
                             "Hotkey Unavailable",
                             &format!(
-                                "Could not register {} — another app may already be using it.",
+                                "Could not register {} - another app may already be using it.",
                                 hk.display_label()
                             ),
                         );
@@ -273,22 +291,15 @@ mod windows_impl {
             let Some(engine) = &self.audio else {
                 return;
             };
-            if let Some(cur) = current_id {
-                if !cur.eq_ignore_ascii_case(target_id) {
-                    self.previous_device_id = Some(cur.to_string());
-                }
-            } else if let Some(last) = &self.last_known_default_id {
-                if !last.eq_ignore_ascii_case(target_id) {
-                    self.previous_device_id = Some(last.clone());
-                }
-            }
-
             if let Err(err) = engine.set_default(target_id) {
                 log_line(&format!("audio: switch to '{target_name}' failed: {err}"));
-            } else {
-                self.last_known_default_id = Some(target_id.to_string());
-                self.refresh_tooltip();
+                return;
             }
+            if let Some(cur) = current_id {
+                self.record_active_default(cur);
+            }
+            self.record_active_default(target_id);
+            self.refresh_tooltip();
         }
 
         /// Cycle to the next starred device (or toggle last 2 / next visible
@@ -304,10 +315,7 @@ mod windows_impl {
             }
 
             let active_ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
-            let current_default = devices
-                .iter()
-                .find(|d| d.is_default() || d.is_default_console)
-                .map(|d| d.id.clone());
+            let current_default = current_default_id(&devices);
 
             let snap = settings::snapshot();
             let Some(next_id) = settings::pick_next_cycle_target(
@@ -375,12 +383,9 @@ mod windows_impl {
                 .unwrap_or_default();
 
             let snap = settings::snapshot();
-            let current_default_id = devices
-                .iter()
-                .find(|d| d.is_default() || d.is_default_console)
-                .map(|d| d.id.clone());
-            if current_default_id.is_some() {
-                self.last_known_default_id = current_default_id.clone();
+            let current_default_id = current_default_id(&devices);
+            if let Some(id) = &current_default_id {
+                self.record_active_default(id);
             }
 
             let visible_devices: Vec<&AudioDevice> = devices
@@ -424,66 +429,44 @@ mod windows_impl {
                     append_str(hmenu, MF_STRING | MF_GRAYED, 0, msg);
                 } else {
                     for (idx, device) in visible_devices.iter().enumerate() {
-                        let starred = settings::is_starred(&snap, &device.id);
-                        let label = if starred {
+                        let label = if settings::is_starred(&snap, &device.id) {
                             format!("\u{2605} {}", device.name)
                         } else {
                             device.name.clone()
                         };
-                        let flags = MF_STRING
-                            | if device.is_default() {
-                                MF_CHECKED
-                            } else {
-                                MF_UNCHECKED
-                            };
-                        append_str(hmenu, flags, (CMD_DEVICE_BASE + idx as u32) as usize, &label);
+                        append_checked(
+                            hmenu,
+                            (CMD_DEVICE_BASE + idx as u32) as usize,
+                            &label,
+                            device.is_default(),
+                        );
                     }
                 }
 
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                append_sep(hmenu);
 
                 // 2. Compact Settings submenu.
                 if let Ok(settings_menu) = CreatePopupMenu() {
-                    let autostart_flags = MF_STRING
-                        | if autostart::is_enabled() {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        };
-                    append_str(
+                    append_checked(
                         settings_menu,
-                        autostart_flags,
                         CMD_AUTOSTART as usize,
                         "Start with Windows",
+                        autostart::is_enabled(),
                     );
-
-                    let update_flags = MF_STRING
-                        | if snap.update_check_on_startup {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        };
-                    append_str(
+                    append_checked(
                         settings_menu,
-                        update_flags,
                         CMD_UPDATE_CHECK_STARTUP as usize,
                         "Check for updates on startup",
+                        snap.update_check_on_startup,
                     );
-
-                    let sync_flags = MF_STRING
-                        | if snap.auto_sync_roles {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        };
-                    append_str(
+                    append_checked(
                         settings_menu,
-                        sync_flags,
                         CMD_AUTO_SYNC_ROLES as usize,
                         "Auto-sync split roles",
+                        snap.auto_sync_roles,
                     );
 
-                    let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    append_sep(settings_menu);
 
                     let hk_label = match snap.cycle_hotkey {
                         Some(hk) => format!("Cycle hotkey: {}...", hk.display_label()),
@@ -502,21 +485,15 @@ mod windows_impl {
                             );
                         } else {
                             for (idx, device) in visible_devices.iter().enumerate() {
-                                let flags = MF_STRING
-                                    | if settings::is_starred(&snap, &device.id) {
-                                        MF_CHECKED
-                                    } else {
-                                        MF_UNCHECKED
-                                    };
-                                append_str(
+                                append_checked(
                                     star_menu,
-                                    flags,
                                     (CMD_STAR_BASE + idx as u32) as usize,
                                     &device.name,
+                                    settings::is_starred(&snap, &device.id),
                                 );
                             }
                             if !snap.starred_devices.is_empty() {
-                                let _ = AppendMenuW(star_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                                append_sep(star_menu);
                                 append_str(
                                     star_menu,
                                     MF_STRING,
@@ -533,7 +510,7 @@ mod windows_impl {
                         append_submenu(settings_menu, star_menu, &star_title);
                     }
 
-                    // Hidden devices submenu — only shown when >= 1 device is hidden.
+                    // Hidden devices submenu - only shown when >= 1 device is hidden.
                     if !hidden_entries.is_empty() {
                         if let Ok(hidden_menu) = CreatePopupMenu() {
                             for (idx, (_, label)) in hidden_entries.iter().enumerate() {
@@ -544,7 +521,7 @@ mod windows_impl {
                                     label,
                                 );
                             }
-                            let _ = AppendMenuW(hidden_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                            append_sep(hidden_menu);
                             append_str(
                                 hidden_menu,
                                 MF_STRING,
@@ -559,7 +536,7 @@ mod windows_impl {
                         }
                     }
 
-                    let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    append_sep(settings_menu);
                     append_str(
                         settings_menu,
                         MF_STRING,
@@ -574,9 +551,7 @@ mod windows_impl {
                 append_str(hmenu, MF_STRING, CMD_QUIT as usize, "Quit");
             }
 
-            let mut pt = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut pt) };
-            let (x, y, align_flags) = clamped_menu_anchor(pt);
+            let (x, y, align_flags) = clamped_menu_anchor();
 
             let cmd = unsafe {
                 let _ = SetForegroundWindow(self.hwnd);
@@ -649,7 +624,6 @@ mod windows_impl {
                 }
                 CMD_CHECK_UPDATES_NOW => {
                     let hwnd_raw = self.hwnd.0 as usize;
-                    let hwnd_exit = hwnd_raw;
                     updater::spawn_manual_check(
                         move |result| {
                             let (title, body) = match result {
@@ -664,7 +638,7 @@ mod windows_impl {
                                 ManualCheckResult::SkippedLocalBuild => (
                                     "Windows Audio Switcher".to_string(),
                                     format!(
-                                        "Local dev build (v{}) — auto-update skipped.",
+                                        "Local dev build (v{}) - auto-update skipped.",
                                         env!("CARGO_PKG_VERSION")
                                     ),
                                 ),
@@ -678,23 +652,9 @@ mod windows_impl {
                                 ),
                             };
                             let payload = Box::into_raw(Box::new(BalloonPayload { title, body }));
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(hwnd_raw as *mut c_void)),
-                                    WM_SHOW_BALLOON,
-                                    WPARAM(0),
-                                    LPARAM(payload as isize),
-                                );
-                            }
+                            post_msg(hwnd_raw, WM_SHOW_BALLOON, payload as isize);
                         },
-                        move || unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_exit as *mut c_void)),
-                                WM_CLOSE,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        },
+                        move || post_msg(hwnd_raw, WM_CLOSE, 0),
                     );
                 }
                 CMD_QUIT => unsafe {
@@ -707,12 +667,7 @@ mod windows_impl {
                             settings::hide_device(&device.id, &device.name);
                             log_line(&format!("devices: hid '{}'", device.name));
                         } else if ctrl_held {
-                            let starred = settings::toggle_starred(&device.id);
-                            log_line(&format!(
-                                "devices: {} '{}'",
-                                if starred { "starred" } else { "unstarred" },
-                                device.name
-                            ));
+                            toggle_star_and_log(device);
                         } else {
                             self.switch_to_device(
                                 &device.id,
@@ -725,12 +680,7 @@ mod windows_impl {
                 id if (CMD_STAR_BASE..CMD_UNHIDE_BASE).contains(&id) => {
                     let idx = (id - CMD_STAR_BASE) as usize;
                     if let Some(device) = visible_devices.get(idx) {
-                        let starred = settings::toggle_starred(&device.id);
-                        log_line(&format!(
-                            "devices: {} '{}'",
-                            if starred { "starred" } else { "unstarred" },
-                            device.name
-                        ));
+                        toggle_star_and_log(device);
                     }
                 }
                 id if id >= CMD_UNHIDE_BASE => {
@@ -743,6 +693,33 @@ mod windows_impl {
                 _ => {}
             }
         }
+    }
+
+    fn post_msg(hwnd_raw: usize, msg: u32, lparam: isize) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut c_void)),
+                msg,
+                WPARAM(0),
+                LPARAM(lparam),
+            );
+        }
+    }
+
+    fn current_default_id(devices: &[AudioDevice]) -> Option<String> {
+        devices
+            .iter()
+            .find(|d| d.is_default() || d.is_default_console)
+            .map(|d| d.id.clone())
+    }
+
+    fn toggle_star_and_log(device: &AudioDevice) {
+        let starred = settings::toggle_starred(&device.id);
+        log_line(&format!(
+            "devices: {} '{}'",
+            if starred { "starred" } else { "unstarred" },
+            device.name
+        ));
     }
 
     /// Copy `text` into a fixed Win32 UTF-16 buffer, always leaving a trailing NUL.
@@ -758,12 +735,7 @@ mod windows_impl {
     }
 
     /// Append a string menu item with `&` escaped to `&&` so device names render literally.
-    unsafe fn append_str(
-        hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU,
-        flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
-        id: usize,
-        text: &str,
-    ) {
+    unsafe fn append_str(hmenu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
         let wide: Vec<u16> = text
             .replace('&', "&&")
             .encode_utf16()
@@ -772,28 +744,43 @@ mod windows_impl {
         let _ = AppendMenuW(hmenu, flags, id, PCWSTR(wide.as_ptr()));
     }
 
-    unsafe fn append_submenu(
-        parent: windows::Win32::UI::WindowsAndMessaging::HMENU,
-        submenu: windows::Win32::UI::WindowsAndMessaging::HMENU,
-        title: &str,
-    ) {
+    unsafe fn append_checked(hmenu: HMENU, id: usize, text: &str, checked: bool) {
+        let flag = if checked { MF_CHECKED } else { MF_UNCHECKED };
+        append_str(hmenu, MF_STRING | flag, id, text);
+    }
+
+    unsafe fn append_sep(hmenu: HMENU) {
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+
+    unsafe fn append_submenu(parent: HMENU, submenu: HMENU, title: &str) {
         append_str(parent, MF_POPUP, submenu.0 as usize, title);
     }
 
-    /// Anchor the popup cleanly inside the monitor's work area (screen minus
-    /// taskbar) before showing it, so it never overlaps the taskbar or gets
-    /// clipped behind a fullscreen window.
-    fn clamped_menu_anchor(pt: POINT) -> (i32, i32, TRACK_POPUP_MENU_FLAGS) {
+    /// Cursor position and the work area of the monitor containing it.
+    pub(crate) fn cursor_monitor_work_area() -> Option<(POINT, RECT)> {
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
         let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
-            return (pt.x, pt.y, TPM_LEFTALIGN | TPM_BOTTOMALIGN);
-        }
+        unsafe { GetMonitorInfoW(hmon, &mut info) }
+            .as_bool()
+            .then_some((pt, info.rcWork))
+    }
 
-        let work = info.rcWork;
+    /// Anchor the popup cleanly inside the monitor's work area (screen minus
+    /// taskbar) before showing it, so it never overlaps the taskbar or gets
+    /// clipped behind a fullscreen window.
+    fn clamped_menu_anchor() -> (i32, i32, TRACK_POPUP_MENU_FLAGS) {
+        let Some((pt, work)) = cursor_monitor_work_area() else {
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            return (pt.x, pt.y, TPM_LEFTALIGN | TPM_BOTTOMALIGN);
+        };
+
         let x = pt.x.clamp(work.left, work.right);
         if pt.y >= work.bottom {
             (x, work.bottom, TPM_LEFTALIGN | TPM_BOTTOMALIGN)
@@ -804,32 +791,21 @@ mod windows_impl {
         }
     }
 
-    /// Enable native Windows 10/11 dark-mode context menu rendering when the
-    /// user's OS theme is dark (no-op on older Windows builds).
-    fn enable_dark_mode_menus() {
+    /// Enable (`init = true`) or refresh (`init = false`) native Windows 10/11
+    /// Light/Dark menu rendering via `uxtheme.dll` (no-op on older builds).
+    fn sync_menu_theme(init: bool) {
         unsafe {
             let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) else {
                 return;
             };
-            // Ordinal 135: SetPreferredAppMode(AllowDark = 1)
-            if let Some(proc) = GetProcAddress(uxtheme, PCSTR(135 as *const u8)) {
-                let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc);
-                let _ = set_mode(1);
+            if init {
+                // Ordinal 135: SetPreferredAppMode(AllowDark = 1)
+                if let Some(proc) = GetProcAddress(uxtheme, PCSTR(135 as *const u8)) {
+                    let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc);
+                    let _ = set_mode(1);
+                }
             }
             // Ordinal 136: FlushMenuThemes()
-            if let Some(proc) = GetProcAddress(uxtheme, PCSTR(136 as *const u8)) {
-                let flush: unsafe extern "system" fn() = std::mem::transmute(proc);
-                flush();
-            }
-        }
-    }
-
-    /// Refresh Win32 menu themes live when Windows toggles Light/Dark mode.
-    fn flush_menu_themes() {
-        unsafe {
-            let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) else {
-                return;
-            };
             if let Some(proc) = GetProcAddress(uxtheme, PCSTR(136 as *const u8)) {
                 let flush: unsafe extern "system" fn() = std::mem::transmute(proc);
                 flush();
@@ -911,7 +887,7 @@ mod windows_impl {
                     if lparam.0 != 0 {
                         let param = PCWSTR(lparam.0 as *const u16);
                         if String::from_utf16_lossy(param.as_wide()) == "ImmersiveColorSet" {
-                            flush_menu_themes();
+                            sync_menu_theme(false);
                         }
                     }
                     return LRESULT(0);
@@ -926,8 +902,6 @@ mod windows_impl {
                 }
                 WM_DESTROY => {
                     let _ = KillTimer(Some(hwnd), TIMER_RETRY_TRAY);
-                    state.unregister_hotkey();
-                    state.remove_tray_icon();
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(state_ptr));
                     PostQuitMessage(0);
@@ -942,7 +916,7 @@ mod windows_impl {
 
     pub fn run() -> Result<(), String> {
         let _com = ComGuard::new()?;
-        enable_dark_mode_menus();
+        sync_menu_theme(true);
 
         // Sync/migrate Scheduled Task autostart and clean up stale %TEMP% installers.
         autostart::sync_on_startup();
@@ -1030,16 +1004,12 @@ mod windows_impl {
         unsafe {
             let state = &mut *state_raw;
 
-            // Keep tooltip synced with active device on startup and external changes.
+            // Unify any split roles present at logon, then sync the tooltip.
+            state.sync_split_roles_if_needed();
             state.refresh_tooltip();
             if let Some(engine) = &mut state.audio {
                 if let Err(err) = engine.register_change_callback(move || {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut c_void)),
-                        WM_UPDATE_TOOLTIP,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                    post_msg(hwnd_raw, WM_UPDATE_TOOLTIP, 0);
                 }) {
                     log_line(&format!("audio: tooltip watcher unavailable: {err}"));
                 }
@@ -1055,14 +1025,7 @@ mod windows_impl {
             }
         }
 
-        updater::spawn_update_check(move || unsafe {
-            let _ = PostMessageW(
-                Some(HWND(hwnd_raw as *mut c_void)),
-                WM_CLOSE,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        });
+        updater::spawn_update_check(move || post_msg(hwnd_raw, WM_CLOSE, 0));
 
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
