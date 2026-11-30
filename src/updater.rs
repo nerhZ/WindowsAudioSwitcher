@@ -1,9 +1,11 @@
-//! Background auto-updater using native Windows WinHTTP + minisign verification.
+//! Background & on-demand auto-updater using native Windows WinHTTP + minisign
+//! verification.
 //!
 //! Fetches the same `latest.json` manifest and base64-wrapped minisign `.sig`
 //! format used since v1.0.0 so existing installations upgrade seamlessly.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use minisign_verify::{PublicKey, Signature};
@@ -21,10 +23,14 @@ pub const UPDATER_PUBKEY_B64: &str =
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU3NkMzNkRBMERBMjBGMTkKUldRWkQ2SU4yalpzNXhHRXVjVG9od2tSZ1FkMmZweVYrVjBjY2FxaG80L0FqNEJlandra05SUisK";
 
 const PLATFORM_KEY: &str = "windows-x86_64";
+const TEMP_INSTALLER_PREFIX: &str = "Windows-Audio-Switcher-";
+const TEMP_INSTALLER_SUFFIX: &str = "-setup.exe";
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_INSTALLER_BYTES: usize = 64 * 1024 * 1024;
 const STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+static CHECK_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Deserialize)]
 struct LatestManifest {
@@ -36,6 +42,37 @@ struct LatestManifest {
 struct PlatformAsset {
     url: String,
     signature: String,
+}
+
+/// Outcome of a user-triggered "Check for updates now" action.
+#[derive(Debug, Clone)]
+pub enum ManualCheckResult {
+    UpToDate(String),
+    Installing(String),
+    SkippedLocalBuild,
+    AlreadyChecking,
+    Failed(String),
+}
+
+/// Remove any leftover `Windows-Audio-Switcher-*-setup.exe` installers from
+/// `%TEMP%` left behind by previous auto-updates.
+pub fn cleanup_temp_installers() {
+    let temp = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(TEMP_INSTALLER_PREFIX)
+            && name_str.ends_with(TEMP_INSTALLER_SUFFIX)
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            log_line(&format!("update: cleaned up stale temp installer {name_str}"));
+        }
+    }
 }
 
 /// Verify `data` against a base64-encoded minisign signature and public key.
@@ -74,7 +111,7 @@ pub fn is_newer_version(current_version: &str, remote_version: &str) -> Result<b
 /// True when running straight out of a local Cargo `target/` directory so a
 /// local build (which pins `version = "1.0.0"`) won't overwrite itself with an
 /// older published release.
-fn is_local_cargo_build() -> bool {
+pub fn is_local_cargo_build() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -105,6 +142,11 @@ pub fn spawn_update_check(request_exit: impl FnOnce() + Send + 'static) {
                 if !update_check_enabled() {
                     return;
                 }
+                if CHECK_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let _guard = ResetCheckGuard;
+
                 log_line("update: checking for updates");
                 let manifest_bytes = match windows_http::https_get(MANIFEST_URL, MAX_MANIFEST_BYTES)
                 {
@@ -126,11 +168,11 @@ pub fn spawn_update_check(request_exit: impl FnOnce() + Send + 'static) {
                 };
 
                 match apply_if_newer(&manifest_bytes) {
-                    Ok(true) => {
-                        log_line("update: installer launched; exiting to apply");
+                    Ok(Some(version)) => {
+                        log_line(&format!("update: v{version} installer launched; exiting to apply"));
                         request_exit();
                     }
-                    Ok(false) => log_line("update: up to date"),
+                    Ok(None) => log_line("update: up to date"),
                     Err(err) => log_line(&format!("update: failed: {err}")),
                 }
             })
@@ -143,14 +185,88 @@ pub fn spawn_update_check(request_exit: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Trigger an immediate on-demand update check from the tray menu.
+pub fn spawn_manual_check(
+    on_result: impl FnOnce(ManualCheckResult) + Send + 'static,
+    request_exit: impl FnOnce() + Send + 'static,
+) {
+    if cfg!(debug_assertions) || is_local_cargo_build() {
+        on_result(ManualCheckResult::SkippedLocalBuild);
+        return;
+    }
+    if CHECK_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        on_result(ManualCheckResult::AlreadyChecking);
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::thread::Builder::new()
+            .name("updater-manual".to_string())
+            .spawn(move || {
+                let _guard = ResetCheckGuard;
+                log_line("update: manual check triggered");
+                let manifest_bytes = match windows_http::https_get(MANIFEST_URL, MAX_MANIFEST_BYTES)
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        log_line(&format!("update: manual check failed: {err}"));
+                        on_result(ManualCheckResult::Failed(err));
+                        return;
+                    }
+                };
+
+                match apply_if_newer(&manifest_bytes) {
+                    Ok(Some(version)) => {
+                        log_line(&format!(
+                            "update: v{version} installer launched; exiting to apply"
+                        ));
+                        on_result(ManualCheckResult::Installing(version));
+                        request_exit();
+                    }
+                    Ok(None) => {
+                        log_line("update: up to date");
+                        on_result(ManualCheckResult::UpToDate(
+                            env!("CARGO_PKG_VERSION").to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        log_line(&format!("update: manual check failed: {err}"));
+                        on_result(ManualCheckResult::Failed(err));
+                    }
+                }
+            })
+            .ok();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        CHECK_IN_PROGRESS.store(false, Ordering::SeqCst);
+        let _ = request_exit;
+        on_result(ManualCheckResult::Failed(
+            "Windows Audio Switcher requires Windows".to_string(),
+        ));
+    }
+}
+
 #[cfg(target_os = "windows")]
-fn apply_if_newer(manifest_bytes: &[u8]) -> Result<bool, String> {
+struct ResetCheckGuard;
+
+#[cfg(target_os = "windows")]
+impl Drop for ResetCheckGuard {
+    fn drop(&mut self) {
+        CHECK_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_if_newer(manifest_bytes: &[u8]) -> Result<Option<String>, String> {
     let manifest: LatestManifest = serde_json::from_slice(manifest_bytes)
         .map_err(|err| format!("failed to parse latest.json: {err}"))?;
 
     let current = env!("CARGO_PKG_VERSION");
     if !is_newer_version(current, &manifest.version)? {
-        return Ok(false);
+        return Ok(None);
     }
 
     let asset = manifest
@@ -166,7 +282,7 @@ fn apply_if_newer(manifest_bytes: &[u8]) -> Result<bool, String> {
     verify_signature(&installer_bytes, &asset.signature, UPDATER_PUBKEY_B64)?;
 
     let temp_path = std::env::temp_dir().join(format!(
-        "Windows-Audio-Switcher-{}-setup.exe",
+        "{TEMP_INSTALLER_PREFIX}{}{TEMP_INSTALLER_SUFFIX}",
         manifest.version
     ));
     std::fs::write(&temp_path, &installer_bytes)
@@ -177,7 +293,7 @@ fn apply_if_newer(manifest_bytes: &[u8]) -> Result<bool, String> {
         .spawn()
         .map_err(|err| format!("failed to launch installer: {err}"))?;
 
-    Ok(true)
+    Ok(Some(manifest.version))
 }
 
 #[cfg(target_os = "windows")]

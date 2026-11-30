@@ -16,29 +16,32 @@ I frequently switch between wireless earbuds, headphones and speakers as my outp
 ## App Features
 
 ### Ultra-Lightweight Native Win32
-- **~370 KB** single native binary and **~1.9 MB** RAM in Task Manager (zero WebView, zero JS runtime, zero background polling threads, **0 idle wakeups/sec**).
-- **On-demand fresh device menu**: queries Windows Core Audio directly when clicked, so newly plugged/unplugged USB/Bluetooth devices, renamed devices, and external default changes are always reflected instantly without polling.
-- **Native work-area positioning & dark mode**: anchors the menu cleanly above the taskbar via `TrackPopupMenuEx` (no overlap, no flicker) and follows Windows Light/Dark theme.
+- **~430 KB** single native binary and **~1.9 MB** RAM in Task Manager (zero WebView, zero JS runtime, zero background polling threads, **0 idle wakeups/sec**).
+- **On-demand fresh device menu**: queries Windows Core Audio directly when clicked, so newly plugged/unplugged USB/Bluetooth devices, renamed devices, and external default changes are always reflected instantly.
+- **Active device tooltip**: hover the tray icon to see the current playback device (stays synced via STA `IMMNotificationClient` with zero polling).
+- **Starred device cycler & customizable global hotkey**: star as many devices as you want (`Ctrl+Click` any device or use **Settings → Cycle devices**), then press your custom global hotkey (set via **Settings → Cycle hotkey**) or **middle-click** the tray icon to silently cycle through them — even inside fullscreen games. Falls back to toggling your last two devices when fewer than two are starred.
+- **Hide noisy endpoints**: `Shift+Click` any device (like unused monitor HDMI audio) to hide it; restore individually or all at once via **Settings → Hidden devices**.
+- **Native work-area positioning & live Light/Dark mode**: anchors cleanly above/below the taskbar via `TrackPopupMenuEx` (no overlap, no flicker) and updates live when Windows switches themes.
 - **Instant logon autostart**: uses a per-user Windows Scheduled Task (Normal priority, no admin required) to bypass Explorer's ~10s `HKCU\...\Run` startup delay.
 
 ## Codebase
 
 ### Tech-stack
 Pure Rust + Win32 (`windows` crate):
-- `Shell_NotifyIconW` + `TrackPopupMenuEx` for the tray icon and on-demand context menu
-- Core Audio (`IMMDeviceEnumerator` + `IPolicyConfig`) on a single STA main thread
+- `Shell_NotifyIconW` + `TrackPopupMenuEx` + `RegisterHotKey` for the tray icon, on-demand context menu, and global hotkey cycler
+- Core Audio (`IMMDeviceEnumerator` + `IPolicyConfig` + STA `IMMNotificationClient`) on a single STA main thread
 - COM Task Scheduler (`ITaskService`) for fast per-user logon autostart
 - Native `WinHTTP` + `minisign-verify` for signed auto-updates from GitHub Releases
 
 ### Building
 ```powershell
-cargo build --release   # outputs target/release/windows-audio-switcher.exe (~370 KB)
+cargo build --release   # outputs target/release/windows-audio-switcher.exe
 cargo test              # runs unit & Core Audio enumeration tests
 scripts/build.ps1       # builds release binary, NSIS installer, and .sig
 ```
 
 ### Versioning
-The repo pins `version = "1.0.0"` in `Cargo.toml`; release versions come from the git tag instead. Tag `v1.0.7`, the release workflow builds and publishes `1.0.7`, and installed copies auto-update.
+The repo pins `version = "1.0.0"` in `Cargo.toml`; release versions come from the git tag instead. Tag `v2.0.0`, the release workflow builds and publishes `2.0.0`, and installed copies auto-update.
 
 ## Credits
 

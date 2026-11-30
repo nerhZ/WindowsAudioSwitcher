@@ -33,6 +33,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export PATH="$PATH:/c/Program Files (x86)/NSIS"
           VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p dist-installer
           makensis "-DVERSION=${VERSION}" installer/installer.nsi

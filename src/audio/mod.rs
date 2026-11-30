@@ -38,6 +38,17 @@ impl AudioEngine {
         Err("Windows Audio Switcher requires Windows".to_string())
     }
 
+    pub fn register_change_callback(
+        &mut self,
+        _on_change: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        Err("Windows Audio Switcher requires Windows".to_string())
+    }
+
+    pub fn default_device_name(&self) -> Option<String> {
+        None
+    }
+
     pub fn list_devices(&self) -> Result<Vec<AudioDevice>, String> {
         Err("Windows Audio Switcher requires Windows".to_string())
     }
@@ -62,11 +73,13 @@ mod windows_impl {
     use super::policyconfig;
     use super::AudioDevice;
     use std::ffi::c_void;
-    use windows::core::{Error as WinError, PWSTR};
+    use windows::core::{implement, Error as WinError, Result as CoreResult, PCWSTR, PWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
-        eCommunications, eConsole, eMultimedia, eRender, ERole, IMMDevice, IMMDeviceEnumerator,
-        MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+        eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
+        IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+        MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -105,16 +118,105 @@ mod windows_impl {
         }
     }
 
+    /// Lightweight COM callback registered on the main STA thread to keep the
+    /// tray tooltip synchronized with external default-device or rename events.
+    /// Strictly filtered so irrelevant mic/volume/format events are ignored.
+    #[implement(IMMNotificationClient)]
+    struct TooltipNotificationClient {
+        on_change: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl IMMNotificationClient_Impl for TooltipNotificationClient_Impl {
+        fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> CoreResult<()> {
+            (self.on_change)();
+            Ok(())
+        }
+
+        fn OnDeviceAdded(&self, _id: &PCWSTR) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn OnDeviceRemoved(&self, _id: &PCWSTR) -> CoreResult<()> {
+            (self.on_change)();
+            Ok(())
+        }
+
+        fn OnDefaultDeviceChanged(
+            &self,
+            flow: EDataFlow,
+            role: ERole,
+            _id: &PCWSTR,
+        ) -> CoreResult<()> {
+            if flow == eRender && role == eConsole {
+                (self.on_change)();
+            }
+            Ok(())
+        }
+
+        fn OnPropertyValueChanged(&self, _id: &PCWSTR, key: &PROPERTYKEY) -> CoreResult<()> {
+            if *key == PKEY_Device_FriendlyName {
+                (self.on_change)();
+            }
+            Ok(())
+        }
+    }
+
     /// Persistent Core Audio handle living on the main STA thread. Reuses a
-    /// single `IMMDeviceEnumerator` across every menu open and device switch.
+    /// single `IMMDeviceEnumerator` across every menu open, switch, and tooltip
+    /// refresh.
     pub struct AudioEngine {
         enumerator: IMMDeviceEnumerator,
+        notification_client: Option<IMMNotificationClient>,
+    }
+
+    impl Drop for AudioEngine {
+        fn drop(&mut self) {
+            if let Some(client) = self.notification_client.take() {
+                unsafe {
+                    let _ = self.enumerator.UnregisterEndpointNotificationCallback(&client);
+                }
+            }
+        }
     }
 
     impl AudioEngine {
         pub fn new() -> Result<Self, String> {
             let enumerator = create_enumerator()?;
-            Ok(Self { enumerator })
+            Ok(Self {
+                enumerator,
+                notification_client: None,
+            })
+        }
+
+        /// Register an STA notification callback (used to refresh the tray
+        /// tooltip when the default render device changes externally).
+        pub fn register_change_callback(
+            &mut self,
+            on_change: impl Fn() + Send + Sync + 'static,
+        ) -> Result<(), String> {
+            if let Some(prev) = self.notification_client.take() {
+                unsafe {
+                    let _ = self.enumerator.UnregisterEndpointNotificationCallback(&prev);
+                }
+            }
+            let client: IMMNotificationClient = TooltipNotificationClient {
+                on_change: Box::new(on_change),
+            }
+            .into();
+            unsafe {
+                self.enumerator
+                    .RegisterEndpointNotificationCallback(&client)
+            }
+            .map_err(|err| format!("RegisterEndpointNotificationCallback: {err}"))?;
+            self.notification_client = Some(client);
+            Ok(())
+        }
+
+        /// Fast lookup of the current default render device's friendly name.
+        pub fn default_device_name(&self) -> Option<String> {
+            let device =
+                unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
+            friendly_name(&device).ok()
         }
 
         pub fn list_devices(&self) -> Result<Vec<AudioDevice>, String> {

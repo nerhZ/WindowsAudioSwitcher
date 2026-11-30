@@ -2,8 +2,8 @@
 
 Pure-Rust native Win32 tray app. Switches every Windows audio default role
 (Console / Multimedia / Communications) at once. No webview, no JS runtime, no
-window ever shown — just a hidden Win32 tray window and an on-demand native
-context menu.
+main window — just a hidden Win32 tray window, an on-demand native context menu,
+and a tiny native modal prompt for binding the cycle hotkey.
 
 ## Commands (run from repo root)
 - Build / lint: `cargo build`, `cargo build --release`, `cargo clippy`
@@ -15,26 +15,34 @@ context menu.
 
 ## Windows-only, but must stay cross-compilable
 All platform code is `#[cfg(target_os = "windows")]` with stubs for other
-platforms (`main.rs`, `tray.rs`, `audio/mod.rs`, `autostart.rs`, `updater.rs`,
-`log.rs`). Keep the stubs compiling.
+platforms (`main.rs`, `tray.rs`, `hotkey.rs`, `audio/mod.rs`, `autostart.rs`,
+`updater.rs`, `log.rs`). Keep the stubs compiling.
 
-## Diagnostics (release has no console)
-`log::log_line()` appends (mutex-guarded) to
-`%LOCALAPPDATA%\com.audioswitch.app\app.log` (rotates at 256 KiB to
-`app.log.old`). `settings.txt` in the same dir (`"true"`/`"false"`) controls
-update-check-on-startup and is cached in memory.
+## Diagnostics & Settings (release has no console)
+- `log::log_line()` appends (mutex-guarded) to
+  `%LOCALAPPDATA%\com.audioswitch.app\app.log` (rotates at 256 KiB to
+  `app.log.old`).
+- `settings.json` in the same dir (cached in memory, auto-migrated from legacy
+  `settings.txt`) stores `update_check_on_startup`, `starred_devices`,
+  `hidden_devices` (`{ id, name }`), and `cycle_hotkey` (`{ modifiers, vk }`).
 
 ## Architecture (single STA main thread, 0 idle wakeups)
 - `src/tray.rs`: Hidden top-level Win32 window (`WindowsAudioSwitcherTrayWnd` —
-  NOT `HWND_MESSAGE`, so it receives `TaskbarCreated` broadcasts). Handles
-  `Shell_NotifyIconW`, retries registration on early logon before Explorer
-  starts, and builds the native `HMENU` on demand when clicked.
+  NOT `HWND_MESSAGE`, so it receives `TaskbarCreated` and `WM_SETTINGCHANGE`
+  broadcasts). Handles `Shell_NotifyIconW`, retries registration on early logon
+  before Explorer starts, refreshes menu themes live on `ImmersiveColorSet`,
+  registers the global cycle hotkey (`RegisterHotKey`), and builds the native
+  `HMENU` on demand when clicked (devices at top, `Ctrl+Click` stars,
+  `Shift+Click` hides, compact `Settings` submenu + `Quit`).
 - `src/tray.rs` clamps the menu anchor to `MONITORINFO.rcWork` (`TPM_BOTTOMALIGN`
   / `TPM_TOPALIGN`) before calling `TrackPopupMenuEx`, so the popup never
-  overlaps the taskbar and never flickers. Escape `&` to `&&` in device names.
+  overlaps the taskbar and never flickers. Escape `&` to `&&` in menu labels.
+- `src/hotkey.rs`: Tiny native Win32 dark/light-aware modal dialog to capture a
+  custom keybind (Esc cancels, Backspace/Delete clears).
 - `src/audio/`: Runs directly on the main STA thread (`AudioEngine` holds one
-  persistent `IMMDeviceEnumerator` + `IPolicyConfig` vtable call). No background
-  polling threads.
+  persistent `IMMDeviceEnumerator`, `IPolicyConfig` vtable call, and a tightly
+  filtered STA `IMMNotificationClient` that only posts `WM_UPDATE_TOOLTIP`). No
+  background polling threads.
 
 ## Autostart (`src/autostart.rs`)
 Uses a per-user Windows Scheduled Task (`LogonTrigger` scoped to the current
@@ -49,10 +57,11 @@ bypasses Windows Explorer's ~10s `HKCU\...\Run` startup delay.
 
 ## Updates & Releases (`src/updater.rs`, `tools/signer/`, `.github/workflows/release.yml`)
 - `Cargo.toml` version is the source of truth; CI rewrites it from the git tag
-  (`v1.0.7` -> `1.0.7`). No manual bump.
+  (`v2.0.0` -> `2.0.0`). No manual bump.
 - Uses Windows native `WinHTTP` + `minisign-verify`, preserving the exact
   `latest.json` + base64 minisign `.sig` format from v1.0.x so existing installs
-  upgrade seamlessly.
+  upgrade seamlessly. Cleans up stale `%TEMP%\Windows-Audio-Switcher-*-setup.exe`
+  installers on startup and supports on-demand checks from the tray menu.
 - `tools/signer` is a standalone Rust CLI (not in the main app's dependency tree)
   that signs release artifacts using `TAURI_SIGNING_PRIVATE_KEY` +
   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
