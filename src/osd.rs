@@ -28,13 +28,14 @@ pub fn hide() {}
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Dwm::{
-        DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmFlush, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
@@ -48,7 +49,7 @@ mod windows_impl {
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
         PostMessageW, RegisterClassExW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE,
-        SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_TIMER,
+        SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_TIMER,
         WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP,
     };
@@ -61,11 +62,86 @@ mod windows_impl {
     const OSD_CLASS: PCWSTR = w!("WindowsAudioSwitcherOsdWnd");
     const TIMER_HIDE: usize = 1;
     const TIMER_TICK: usize = 2;
+    const WM_OSD_FRAME: u32 = WM_APP + 1;
     const INSTANT_DURATION_MS: u32 = 1500;
     const CONFIRMED_DURATION_MS: u32 = 550;
-    const TICK_INTERVAL_MS: u32 = 33;
+    const FALLBACK_FRAME_MS: u32 = 16;
 
     static ACTIVE_OSD: AtomicUsize = AtomicUsize::new(0);
+
+    struct VsyncControl {
+        stop: AtomicBool,
+        frame_pending: AtomicBool,
+    }
+
+    struct VsyncTicker {
+        ctrl: Arc<VsyncControl>,
+    }
+
+    impl VsyncTicker {
+        fn start(hwnd: HWND) -> Option<Self> {
+            let ctrl = Arc::new(VsyncControl {
+                stop: AtomicBool::new(false),
+                frame_pending: AtomicBool::new(false),
+            });
+            let bg = Arc::clone(&ctrl);
+            let hwnd_raw = hwnd.0 as usize;
+            std::thread::Builder::new()
+                .name("osd-vsync".into())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    let fallback = Duration::from_millis(FALLBACK_FRAME_MS as u64);
+                    let mut fast_flushes = 0u8;
+                    while !bg.stop.load(Ordering::Acquire) {
+                        let t0 = Instant::now();
+                        let err = unsafe { DwmFlush() }.is_err();
+                        if err {
+                            fast_flushes = 0;
+                            std::thread::sleep(fallback);
+                        } else if t0.elapsed() < Duration::from_millis(1) {
+                            fast_flushes = fast_flushes.saturating_add(1);
+                            if fast_flushes >= 2 {
+                                std::thread::sleep(fallback);
+                            }
+                        } else {
+                            fast_flushes = 0;
+                        }
+                        if bg.stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if bg
+                            .frame_pending
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let ok = unsafe {
+                                PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut c_void)),
+                                    WM_OSD_FRAME,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                )
+                            };
+                            if ok.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                })
+                .ok()?;
+            Some(Self { ctrl })
+        }
+
+        fn ack_frame(&self) {
+            self.ctrl.frame_pending.store(false, Ordering::Release);
+        }
+    }
+
+    impl Drop for VsyncTicker {
+        fn drop(&mut self) {
+            self.ctrl.stop.store(true, Ordering::Release);
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum OsdMode {
@@ -91,6 +167,7 @@ mod windows_impl {
         dpi: u32,
         font: OwnedFont,
         small_font: OwnedFont,
+        vsync: Option<VsyncTicker>,
     }
 
     struct OsdPalette {
@@ -180,15 +257,23 @@ mod windows_impl {
         rounded
     }
 
-    unsafe fn set_osd_timers(hwnd: HWND, timed_ms: Option<u32>) {
+    unsafe fn set_osd_schedule(hwnd: HWND, state: &mut OsdState, timed_ms: Option<u32>) {
         match timed_ms {
             Some(ms) => {
+                state.vsync = None;
                 let _ = KillTimer(Some(hwnd), TIMER_TICK);
                 let _ = SetTimer(Some(hwnd), TIMER_HIDE, ms, None);
             }
             None => {
                 let _ = KillTimer(Some(hwnd), TIMER_HIDE);
-                let _ = SetTimer(Some(hwnd), TIMER_TICK, TICK_INTERVAL_MS, None);
+                if state.vsync.is_none() {
+                    state.vsync = VsyncTicker::start(hwnd);
+                }
+                if state.vsync.is_some() {
+                    let _ = KillTimer(Some(hwnd), TIMER_TICK);
+                } else {
+                    let _ = SetTimer(Some(hwnd), TIMER_TICK, FALLBACK_FRAME_MS, None);
+                }
             }
         }
     }
@@ -362,6 +447,34 @@ mod windows_impl {
         SelectObject(hdc, old_font);
     }
 
+    unsafe fn tick_pending(hwnd: HWND, state: &mut OsdState) {
+        if let OsdMode::Pending {
+            started_at,
+            delay_ms,
+            notify_hwnd_raw,
+            commit_msg,
+            ref mut committed,
+        } = state.mode
+        {
+            if !*committed && started_at.elapsed() >= Duration::from_millis(delay_ms as u64) {
+                *committed = true;
+                state.vsync = None;
+                let _ = KillTimer(Some(hwnd), TIMER_TICK);
+                let _ = PostMessageW(
+                    Some(HWND(notify_hwnd_raw as *mut c_void)),
+                    commit_msg,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            } else {
+                redraw_now(hwnd);
+            }
+        } else {
+            state.vsync = None;
+            let _ = KillTimer(Some(hwnd), TIMER_TICK);
+        }
+    }
+
     unsafe extern "system" fn osd_proc(
         hwnd: HWND,
         msg: u32,
@@ -376,32 +489,15 @@ mod windows_impl {
                     let _ = DestroyWindow(hwnd);
                     LRESULT(0)
                 }
-                WM_TIMER if wparam.0 == TIMER_TICK => {
-                    if let OsdMode::Pending {
-                        started_at,
-                        delay_ms,
-                        notify_hwnd_raw,
-                        commit_msg,
-                        ref mut committed,
-                    } = state.mode
-                    {
-                        if !*committed
-                            && started_at.elapsed() >= Duration::from_millis(delay_ms as u64)
-                        {
-                            *committed = true;
-                            let _ = KillTimer(Some(hwnd), TIMER_TICK);
-                            let _ = PostMessageW(
-                                Some(HWND(notify_hwnd_raw as *mut c_void)),
-                                commit_msg,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        } else {
-                            redraw_now(hwnd);
-                        }
-                    } else {
-                        let _ = KillTimer(Some(hwnd), TIMER_TICK);
+                WM_OSD_FRAME => {
+                    tick_pending(hwnd, state);
+                    if let Some(vsync) = &state.vsync {
+                        vsync.ack_frame();
                     }
+                    LRESULT(0)
+                }
+                WM_TIMER if wparam.0 == TIMER_TICK => {
+                    tick_pending(hwnd, state);
                     LRESULT(0)
                 }
                 WM_PAINT => {
@@ -483,7 +579,7 @@ mod windows_impl {
                     osd_geometry(&state.text, state.total, state.font.raw(), dpi);
                 unsafe {
                     state.rounded_dwm = apply_osd_dwm(existing, dark_mode);
-                    set_osd_timers(existing, timed_ms);
+                    set_osd_schedule(existing, state, timed_ms);
                     let _ = SetWindowPos(
                         existing,
                         Some(HWND_TOPMOST),
@@ -527,6 +623,7 @@ mod windows_impl {
             dpi,
             font,
             small_font,
+            vsync: None,
         }));
 
         let Ok(hwnd) = (unsafe {
@@ -559,10 +656,10 @@ mod windows_impl {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 242, LWA_ALPHA);
             (*state_raw).rounded_dwm = apply_osd_dwm(hwnd, dark_mode);
             ACTIVE_OSD.store(hwnd.0 as usize, Ordering::Release);
-            set_osd_timers(hwnd, timed_ms);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             redraw_now(hwnd);
             dwm_set(hwnd, DWMWA_CLOAK, &0i32);
+            set_osd_schedule(hwnd, &mut *state_raw, timed_ms);
         }
     }
 
