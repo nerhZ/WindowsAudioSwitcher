@@ -12,7 +12,7 @@
 #[cfg(target_os = "windows")]
 pub use windows_impl::run;
 #[cfg(target_os = "windows")]
-pub(crate) use windows_impl::cursor_monitor_work_area;
+pub(crate) use windows_impl::{cursor_monitor_work_area, load_app_icon};
 
 #[cfg(not(target_os = "windows"))]
 pub fn run() -> Result<(), String> {
@@ -39,16 +39,17 @@ mod windows_impl {
         NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
         GetWindowLongPtrW, KillTimer, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
         RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenuEx,
         TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR,
-        MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-        MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WM_APP, WM_CLOSE, WM_CREATE,
-        WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
-        WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+        LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+        MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+        TRACK_POPUP_MENU_FLAGS, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
+        WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     use crate::audio::{AudioDevice, AudioEngine, ComGuard};
@@ -78,15 +79,14 @@ mod windows_impl {
     const CMD_AUTO_SYNC_ROLES: u32 = 3;
     const CMD_SET_HOTKEY: u32 = 4;
     const CMD_CHECK_UPDATES_NOW: u32 = 5;
-    const CMD_CLEAR_STARS: u32 = 6;
+    const CMD_EDIT_CYCLE_DEVICES: u32 = 6;
     const CMD_UNHIDE_ALL: u32 = 7;
     const CMD_QUIT: u32 = 8;
 
     const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(2);
 
     const CMD_DEVICE_BASE: u32 = 1_000;
-    const CMD_STAR_BASE: u32 = 2_000;
-    const CMD_UNHIDE_BASE: u32 = 3_000;
+    const CMD_UNHIDE_BASE: u32 = 2_000;
 
     struct BalloonPayload {
         title: String,
@@ -100,7 +100,7 @@ mod windows_impl {
         tray_added: bool,
         add_error_logged: bool,
         menu_open: bool,
-        hotkey_dialog_open: bool,
+        dialog_open: bool,
         hotkey_registered: bool,
         tooltip: String,
         previous_device_id: Option<String>,
@@ -113,11 +113,6 @@ mod windows_impl {
         fn drop(&mut self) {
             self.unregister_hotkey();
             self.remove_tray_icon();
-            if !self.icon.is_invalid() {
-                unsafe {
-                    let _ = DestroyIcon(self.icon);
-                }
-            }
         }
     }
 
@@ -336,10 +331,10 @@ mod windows_impl {
         }
 
         fn open_hotkey_dialog(&mut self) {
-            if self.hotkey_dialog_open {
+            if self.dialog_open {
                 return;
             }
-            self.hotkey_dialog_open = true;
+            self.dialog_open = true;
             // Temporarily unregister so pressing the existing hotkey doesn't
             // trigger a device cycle while the user is re-binding it.
             let existing = settings::cycle_hotkey();
@@ -358,11 +353,20 @@ mod windows_impl {
                     self.apply_hotkey(existing, false);
                 }
             }
-            self.hotkey_dialog_open = false;
+            self.dialog_open = false;
+        }
+
+        fn open_cycle_devices_dialog(&mut self, devices: Vec<(String, String)>) {
+            if self.dialog_open {
+                return;
+            }
+            self.dialog_open = true;
+            hotkey::edit_cycle_devices(devices);
+            self.dialog_open = false;
         }
 
         fn show_context_menu(&mut self) {
-            if self.menu_open || self.hotkey_dialog_open {
+            if self.menu_open || self.dialog_open {
                 unsafe {
                     let _ = SetForegroundWindow(self.hwnd);
                 }
@@ -474,41 +478,17 @@ mod windows_impl {
                     };
                     append_str(settings_menu, MF_STRING, CMD_SET_HOTKEY as usize, &hk_label);
 
-                    // Starred devices submenu (also Ctrl+Click on main list).
-                    if let Ok(star_menu) = CreatePopupMenu() {
-                        if visible_devices.is_empty() {
-                            append_str(
-                                star_menu,
-                                MF_STRING | MF_GRAYED,
-                                0,
-                                "No visible devices",
-                            );
-                        } else {
-                            for (idx, device) in visible_devices.iter().enumerate() {
-                                append_checked(
-                                    star_menu,
-                                    (CMD_STAR_BASE + idx as u32) as usize,
-                                    &device.name,
-                                    settings::is_starred(&snap, &device.id),
-                                );
-                            }
-                            if !snap.starred_devices.is_empty() {
-                                append_sep(star_menu);
-                                append_str(
-                                    star_menu,
-                                    MF_STRING,
-                                    CMD_CLEAR_STARS as usize,
-                                    "Clear all stars",
-                                );
-                            }
-                        }
-                        let star_title = if snap.starred_devices.is_empty() {
-                            "Cycle devices (Ctrl+Click)".to_string()
-                        } else {
-                            format!("Cycle devices ({})", snap.starred_devices.len())
-                        };
-                        append_submenu(settings_menu, star_menu, &star_title);
-                    }
+                    let star_title = if snap.starred_devices.is_empty() {
+                        "Cycle devices...".to_string()
+                    } else {
+                        format!("Cycle devices ({})...", snap.starred_devices.len())
+                    };
+                    append_str(
+                        settings_menu,
+                        MF_STRING,
+                        CMD_EDIT_CYCLE_DEVICES as usize,
+                        &star_title,
+                    );
 
                     // Hidden devices submenu - only shown when >= 1 device is hidden.
                     if !hidden_entries.is_empty() {
@@ -616,8 +596,12 @@ mod windows_impl {
                 CMD_SET_HOTKEY => {
                     self.open_hotkey_dialog();
                 }
-                CMD_CLEAR_STARS => {
-                    settings::clear_starred();
+                CMD_EDIT_CYCLE_DEVICES => {
+                    let list: Vec<(String, String)> = visible_devices
+                        .iter()
+                        .map(|d| (d.id.clone(), d.name.clone()))
+                        .collect();
+                    self.open_cycle_devices_dialog(list);
                 }
                 CMD_UNHIDE_ALL => {
                     settings::unhide_all();
@@ -660,7 +644,7 @@ mod windows_impl {
                 CMD_QUIT => unsafe {
                     let _ = DestroyWindow(self.hwnd);
                 },
-                id if (CMD_DEVICE_BASE..CMD_STAR_BASE).contains(&id) => {
+                id if (CMD_DEVICE_BASE..CMD_UNHIDE_BASE).contains(&id) => {
                     let idx = (id - CMD_DEVICE_BASE) as usize;
                     if let Some(device) = visible_devices.get(idx) {
                         if shift_held {
@@ -675,12 +659,6 @@ mod windows_impl {
                                 current_default_id.as_deref(),
                             );
                         }
-                    }
-                }
-                id if (CMD_STAR_BASE..CMD_UNHIDE_BASE).contains(&id) => {
-                    let idx = (id - CMD_STAR_BASE) as usize;
-                    if let Some(device) = visible_devices.get(idx) {
-                        toggle_star_and_log(device);
                     }
                 }
                 id if id >= CMD_UNHIDE_BASE => {
@@ -813,10 +791,13 @@ mod windows_impl {
         }
     }
 
-    fn load_tray_icon(hinstance: HINSTANCE) -> HICON {
+    pub(crate) fn load_app_icon(hinstance: HINSTANCE, small: bool) -> HICON {
         unsafe {
-            let cx = GetSystemMetrics(SM_CXSMICON);
-            let cy = GetSystemMetrics(SM_CYSMICON);
+            let (cx, cy) = if small {
+                (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+            } else {
+                (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
+            };
             // MAKEINTRESOURCEW(1): integer resource ID 1 embedded by build.rs.
             #[allow(clippy::manual_dangling_ptr)]
             let icon_res = PCWSTR(1usize as *const u16);
@@ -826,7 +807,7 @@ mod windows_impl {
                 IMAGE_ICON,
                 cx,
                 cy,
-                LR_DEFAULTCOLOR,
+                LR_DEFAULTCOLOR | LR_SHARED,
             )
             .map(|h| HICON(h.0))
             .unwrap_or_default()
@@ -949,7 +930,7 @@ mod windows_impl {
         }
 
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        let icon = load_tray_icon(hinstance);
+        let icon = load_app_icon(hinstance, true);
         if icon.is_invalid() {
             log_line(&format!(
                 "tray: LoadImageW icon failed: {}",
@@ -964,7 +945,7 @@ mod windows_impl {
             tray_added: false,
             add_error_logged: false,
             menu_open: false,
-            hotkey_dialog_open: false,
+            dialog_open: false,
             hotkey_registered: false,
             tooltip: "Windows Audio Switcher".to_string(),
             previous_device_id: None,
