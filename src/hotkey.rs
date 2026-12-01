@@ -1,5 +1,5 @@
-//! Tiny, zero-dependency native Win32 popup window to capture a custom global
-//! hotkey combination (e.g. `Ctrl+Alt+A` or `F9`).
+//! Tiny, zero-dependency native Win32 popup dialogs to capture a custom
+//! global hotkey, star cycle devices, and configure the gated cycle delay.
 
 use crate::settings::HotkeyConfig;
 
@@ -15,7 +15,12 @@ pub enum CaptureResult {
 }
 
 #[cfg(target_os = "windows")]
-pub use windows_impl::{capture_hotkey, edit_cycle_devices};
+pub use windows_impl::{capture_hotkey, edit_cycle_delay, edit_cycle_devices};
+#[cfg(target_os = "windows")]
+pub(crate) use windows_impl::{
+    client_rect, cursor_monitor_dpi, dispatch_state, draw_text, dwm_set, fill_solid, frame_solid,
+    is_dark_mode, scale_px, OwnedFont,
+};
 
 #[cfg(not(target_os = "windows"))]
 pub fn capture_hotkey(_current: Option<HotkeyConfig>) -> CaptureResult {
@@ -25,36 +30,51 @@ pub fn capture_hotkey(_current: Option<HotkeyConfig>) -> CaptureResult {
 #[cfg(not(target_os = "windows"))]
 pub fn edit_cycle_devices(_devices: Vec<(String, String)>) {}
 
+#[cfg(not(target_os = "windows"))]
+pub fn edit_cycle_delay(_current_ms: u32) -> Option<u32> {
+    None
+}
+
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    use windows::Win32::Foundation::{
+        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    };
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-        FrameRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
-        HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+        FrameRect, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, SelectObject,
+        SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+        DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+        DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
+        HDC, HFONT, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+    use windows::Win32::UI::HiDpi::{
+        AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
         VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetMessageW, GetWindowLongPtrW, LoadCursorW, RegisterClassExW,
-        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
-        GWLP_USERDATA, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
-        WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
-        WS_CAPTION, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+        GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage,
+        RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOACTIVATE,
+        SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_CREATE,
+        WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOPMOST, WS_POPUP,
+        WS_SYSMENU,
     };
 
     use super::CaptureResult;
@@ -65,38 +85,123 @@ mod windows_impl {
 
     const DIALOG_CLASS: PCWSTR = w!("WindowsAudioSwitcherHotkeyWnd");
     const CYCLE_CLASS: PCWSTR = w!("WindowsAudioSwitcherCycleWnd");
-    const WIN_W: i32 = 360;
-    const WIN_H: i32 = 170;
+    const DELAY_CLASS: PCWSTR = w!("WindowsAudioSwitcherDelayWnd");
+
+    const HOTKEY_CLIENT_W: i32 = 360;
+    const HOTKEY_CLIENT_H: i32 = 140;
 
     const CYCLE_CLIENT_W: i32 = 380;
     const CYCLE_PAD: i32 = 12;
     const CYCLE_ROW_H: i32 = 34;
     const CYCLE_FOOTER_H: i32 = 52;
 
-    struct DialogState {
-        current_label: String,
-        preview: String,
-        dark_mode: bool,
-        title_font: HFONT,
-        body_font: HFONT,
-        result: CaptureResult,
-        done: AtomicBool,
+    const DELAY_CLIENT_W: i32 = 340;
+    const DELAY_CLIENT_H: i32 = 154;
+    const TIMER_CARET: usize = 1;
+    const CARET_INTERVAL_MS: u32 = 530;
+
+    pub(crate) struct OwnedFont(HFONT);
+
+    impl OwnedFont {
+        pub(crate) fn new(dip: i32, dpi: u32, weight: u32) -> Self {
+            let font = unsafe {
+                CreateFontW(
+                    scale_px(dip, dpi),
+                    0,
+                    0,
+                    0,
+                    weight as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                    w!("Segoe UI"),
+                )
+            };
+            Self(font)
+        }
+
+        pub(crate) fn raw(&self) -> HFONT {
+            self.0
+        }
     }
 
-    impl Drop for DialogState {
+    impl Drop for OwnedFont {
         fn drop(&mut self) {
-            unsafe {
-                if !self.title_font.is_invalid() {
-                    let _ = DeleteObject(self.title_font.into());
-                }
-                if !self.body_font.is_invalid() {
-                    let _ = DeleteObject(self.body_font.into());
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(self.0.into());
                 }
             }
         }
     }
 
-    fn is_dark_mode() -> bool {
+    struct DialogPalette {
+        bg: COLORREF,
+        fg: COLORREF,
+        muted: COLORREF,
+        hover_bg: COLORREF,
+        checkbox_border: COLORREF,
+        btn_bg: COLORREF,
+        btn_hover: COLORREF,
+        cycle_divider: COLORREF,
+        delay_divider: COLORREF,
+        input_bg: COLORREF,
+        sel_bg: COLORREF,
+        err: COLORREF,
+        accent: COLORREF,
+        save_hover: COLORREF,
+    }
+
+    impl DialogPalette {
+        const DARK: Self = Self {
+            bg: COLORREF(0x0020_2020),
+            fg: COLORREF(0x00FF_FFFF),
+            muted: COLORREF(0x00A8_A8A8),
+            hover_bg: COLORREF(0x002D_2D2D),
+            checkbox_border: COLORREF(0x006E_6E6E),
+            btn_bg: COLORREF(0x002E_2E2E),
+            btn_hover: COLORREF(0x003B_3B3B),
+            cycle_divider: COLORREF(0x0033_3333),
+            delay_divider: COLORREF(0x003D_3D3D),
+            input_bg: COLORREF(0x002B_2B2B),
+            sel_bg: COLORREF(0x006A_4920),
+            err: COLORREF(0x0078_78FF),
+            accent: COLORREF(0x00D4_7800),
+            save_hover: COLORREF(0x00E6_8610),
+        };
+
+        const LIGHT: Self = Self {
+            bg: COLORREF(0x00F9_F9F9),
+            fg: COLORREF(0x001A_1A1A),
+            muted: COLORREF(0x0066_6666),
+            hover_bg: COLORREF(0x00E8_E8E8),
+            checkbox_border: COLORREF(0x008A_8A8A),
+            btn_bg: COLORREF(0x00EB_EBEB),
+            btn_hover: COLORREF(0x00DC_DCDC),
+            cycle_divider: COLORREF(0x00E0_E0E0),
+            delay_divider: COLORREF(0x00D0_D0D0),
+            input_bg: COLORREF(0x00FF_FFFF),
+            sel_bg: COLORREF(0x00F5_D9B8),
+            err: COLORREF(0x002B_2BC4),
+            accent: COLORREF(0x00D4_7800),
+            save_hover: COLORREF(0x00E6_8610),
+        };
+
+        fn get(dark: bool) -> &'static Self {
+            if dark {
+                &Self::DARK
+            } else {
+                &Self::LIGHT
+            }
+        }
+    }
+
+    pub(crate) fn is_dark_mode() -> bool {
         let mut hkey = HKEY::default();
         let opened = unsafe {
             RegOpenKeyExW(
@@ -127,6 +232,271 @@ mod windows_impl {
         }
         ok.is_ok() && value == 0
     }
+
+    pub(crate) fn cursor_monitor_dpi() -> u32 {
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        let mut dx = 96u32;
+        let mut dy = 96u32;
+        if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_ok()
+            && dx > 0
+        {
+            dx
+        } else {
+            96
+        }
+    }
+
+    pub(crate) fn scale_px(dip: i32, dpi: u32) -> i32 {
+        (dip as f32 * dpi as f32 / 96.0).round() as i32
+    }
+
+    pub(crate) unsafe fn client_rect(hwnd: HWND) -> RECT {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        rc
+    }
+
+    pub(crate) unsafe fn dwm_set<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, val: &T) -> bool {
+        DwmSetWindowAttribute(
+            hwnd,
+            attr,
+            val as *const T as *const c_void,
+            std::mem::size_of::<T>() as u32,
+        )
+        .is_ok()
+    }
+
+    pub(crate) unsafe fn fill_solid(hdc: HDC, rect: RECT, color: COLORREF) {
+        let brush = CreateSolidBrush(color);
+        FillRect(hdc, &rect, brush);
+        let _ = DeleteObject(brush.into());
+    }
+
+    pub(crate) unsafe fn frame_solid(hdc: HDC, rect: RECT, color: COLORREF) {
+        let brush = CreateSolidBrush(color);
+        FrameRect(hdc, &rect, brush);
+        let _ = DeleteObject(brush.into());
+    }
+
+    pub(crate) unsafe fn draw_text(
+        hdc: HDC,
+        font: HFONT,
+        color: COLORREF,
+        mut rect: RECT,
+        text: &str,
+        flags: DRAW_TEXT_FORMAT,
+    ) {
+        SelectObject(hdc, font.into());
+        SetTextColor(hdc, color);
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        DrawTextW(hdc, &mut wide, &mut rect, flags);
+    }
+
+    unsafe fn draw_button(
+        hdc: HDC,
+        font: HFONT,
+        rect: RECT,
+        label: &str,
+        bg: Option<COLORREF>,
+        border: Option<COLORREF>,
+        fg: COLORREF,
+    ) {
+        if let Some(c) = bg {
+            fill_solid(hdc, rect, c);
+        }
+        if let Some(c) = border {
+            frame_solid(hdc, rect, c);
+        }
+        draw_text(
+            hdc,
+            font,
+            fg,
+            rect,
+            label,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+
+    pub(crate) unsafe fn dispatch_state<S>(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        on_create: impl FnOnce(HWND),
+        handler: impl FnOnce(HWND, &mut S, u32, WPARAM, LPARAM) -> LRESULT,
+    ) -> LRESULT {
+        if msg == WM_CREATE {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            on_create(hwnd);
+            return LRESULT(0);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut S;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        handler(hwnd, &mut *ptr, msg, wparam, lparam)
+    }
+
+    unsafe fn close_modal(hwnd: HWND, done: &AtomicBool) -> LRESULT {
+        done.store(true, Ordering::Release);
+        let _ = DestroyWindow(hwnd);
+        LRESULT(0)
+    }
+
+    unsafe fn handle_dpi_change(
+        hwnd: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        dpi_slot: &mut u32,
+        rebuild_fonts: impl FnOnce(u32),
+    ) -> LRESULT {
+        let new_dpi = (wparam.0 & 0xFFFF) as u32;
+        if new_dpi > 0 {
+            *dpi_slot = new_dpi;
+            rebuild_fonts(new_dpi);
+        }
+        let suggested = &*(lparam.0 as *const RECT);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            suggested.left,
+            suggested.top,
+            suggested.right - suggested.left,
+            suggested.bottom - suggested.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let _ = InvalidateRect(Some(hwnd), None, true);
+        LRESULT(0)
+    }
+
+    fn adjusted_window_size(
+        client_w_dip: i32,
+        client_h_dip: i32,
+        style: WINDOW_STYLE,
+        ex_style: WINDOW_EX_STYLE,
+        dpi: u32,
+    ) -> (i32, i32) {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: scale_px(client_w_dip, dpi),
+            bottom: scale_px(client_h_dip, dpi),
+        };
+        let _ = unsafe { AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, dpi) };
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    fn centered_origin(w: i32, h: i32) -> (i32, i32) {
+        if let Some((_, mon)) = crate::tray::cursor_monitor_work_area() {
+            let x = mon.left + ((mon.right - mon.left - w) / 2);
+            let y = mon.top + ((mon.bottom - mon.top - h) / 2);
+            (
+                x.clamp(mon.left, (mon.right - w).max(mon.left)),
+                y.clamp(mon.top, (mon.bottom - h).max(mon.top)),
+            )
+        } else {
+            (200, 200)
+        }
+    }
+
+    fn run_modal_dialog<S>(
+        class_name: PCWSTR,
+        title: PCWSTR,
+        proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        client_w_dip: i32,
+        client_h_dip: i32,
+        init: impl FnOnce(u32, bool) -> S,
+        done_flag: impl Fn(&S) -> &AtomicBool,
+    ) -> Option<S> {
+        let hmodule = unsafe { GetModuleHandleW(None) }.ok()?;
+        let hinstance: HINSTANCE = hmodule.into();
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: hinstance,
+            hIcon: crate::tray::load_app_icon(hinstance, false),
+            hIconSm: crate::tray::load_app_icon(hinstance, true),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = unsafe { RegisterClassExW(&wc) };
+
+        let dpi = cursor_monitor_dpi();
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let ex_style = WS_EX_TOPMOST;
+        let (win_w, win_h) = adjusted_window_size(client_w_dip, client_h_dip, style, ex_style, dpi);
+        let (x, y) = centered_origin(win_w, win_h);
+
+        let dark_mode = is_dark_mode();
+        let state_raw = Box::into_raw(Box::new(init(dpi, dark_mode)));
+
+        let Ok(hwnd) = (unsafe {
+            CreateWindowExW(
+                ex_style,
+                class_name,
+                title,
+                style,
+                x,
+                y,
+                win_w,
+                win_h,
+                None,
+                None,
+                Some(hinstance),
+                Some(state_raw as *const c_void),
+            )
+        }) else {
+            unsafe { drop(Box::from_raw(state_raw)) };
+            return None;
+        };
+
+        unsafe {
+            if dark_mode {
+                let enabled: i32 = 1;
+                dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &enabled);
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+
+            let mut msg = MSG::default();
+            while !done_flag(&*state_raw).load(Ordering::Acquire) {
+                let ret = GetMessageW(&mut msg, None, 0, 0);
+                if ret.0 == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    break;
+                }
+                if ret.0 < 0 {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            if !done_flag(&*state_raw).load(Ordering::Acquire) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+            }
+
+            Some(*Box::from_raw(state_raw))
+        }
+    }
+
+    fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
+        x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
+    fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
+        let x = (lparam.0 as u32 & 0xFFFF) as i16 as i32;
+        let y = ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32;
+        (x, y)
+    }
+
+    // ---- Set Cycle Hotkey dialog ----
 
     const MODIFIER_VKS: [(u16, u32); 11] = [
         (VK_CONTROL.0, MOD_CTRL_BIT),
@@ -167,73 +537,15 @@ mod windows_impl {
         }
     }
 
-    unsafe fn finish(hwnd: HWND, state: &mut DialogState, result: CaptureResult) -> LRESULT {
-        state.result = result;
-        state.done.store(true, Ordering::Release);
-        let _ = DestroyWindow(hwnd);
-        LRESULT(0)
-    }
-
-    unsafe fn draw_centered(
-        hdc: HDC,
-        font: HFONT,
-        color: COLORREF,
-        mut rect: RECT,
-        text: &str,
-    ) {
-        SelectObject(hdc, font.into());
-        SetTextColor(hdc, color);
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        DrawTextW(hdc, &mut wide, &mut rect, DT_CENTER | DT_WORDBREAK);
-    }
-
-    unsafe fn fill_solid(hdc: HDC, rect: RECT, color: COLORREF) {
-        let brush = CreateSolidBrush(color);
-        FillRect(hdc, &rect, brush);
-        let _ = DeleteObject(brush.into());
-    }
-
-    unsafe fn frame_solid(hdc: HDC, rect: RECT, color: COLORREF) {
-        let brush = CreateSolidBrush(color);
-        FrameRect(hdc, &rect, brush);
-        let _ = DeleteObject(brush.into());
-    }
-
-    fn centered_origin(w: i32, h: i32) -> (i32, i32) {
-        if let Some((_, mon)) = crate::tray::cursor_monitor_work_area() {
-            let x = mon.left + ((mon.right - mon.left - w) / 2);
-            let y = mon.top + ((mon.bottom - mon.top - h) / 2);
-            (
-                x.clamp(mon.left, (mon.right - w).max(mon.left)),
-                y.clamp(mon.top, (mon.bottom - h).max(mon.top)),
-            )
-        } else {
-            (200, 200)
-        }
-    }
-
-    unsafe fn apply_dark_titlebar(hwnd: HWND, dark_mode: bool) {
-        if dark_mode {
-            let enabled: i32 = 1;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &enabled as *const i32 as *const c_void,
-                std::mem::size_of::<i32>() as u32,
-            );
-        }
-    }
-
-    unsafe fn run_modal_loop(done: &AtomicBool) {
-        let mut msg = MSG::default();
-        while !done.load(Ordering::Acquire) {
-            let ret = GetMessageW(&mut msg, None, 0, 0);
-            if ret.0 <= 0 {
-                break;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    struct DialogState {
+        current_label: String,
+        preview: String,
+        dark_mode: bool,
+        dpi: u32,
+        title_font: OwnedFont,
+        body_font: OwnedFont,
+        result: CaptureResult,
+        done: AtomicBool,
     }
 
     unsafe extern "system" fn dlg_proc(
@@ -242,182 +554,128 @@ mod windows_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_CREATE {
-            let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            return LRESULT(0);
-        }
+        dispatch_state::<DialogState>(hwnd, msg, wparam, lparam, |_| {}, |hwnd, state, msg, wparam, lparam| {
+            match msg {
+                WM_DPICHANGED => handle_dpi_change(hwnd, wparam, lparam, &mut state.dpi, |dpi| {
+                    state.title_font = OwnedFont::new(-20, dpi, FW_SEMIBOLD.0);
+                    state.body_font = OwnedFont::new(-14, dpi, FW_NORMAL.0);
+                }),
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    let vk = wparam.0 as u32;
+                    let mods = current_modifiers();
 
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogState;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let state = &mut *ptr;
-
-        match msg {
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let vk = wparam.0 as u32;
-                let mods = current_modifiers();
-
-                if vk == VK_ESCAPE.0 as u32 && mods == 0 {
-                    return finish(hwnd, state, CaptureResult::Cancelled);
+                    if vk == VK_ESCAPE.0 as u32 && mods == 0 {
+                        state.result = CaptureResult::Cancelled;
+                        return close_modal(hwnd, &state.done);
+                    }
+                    if (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32) && mods == 0 {
+                        state.result = CaptureResult::Cleared;
+                        return close_modal(hwnd, &state.done);
+                    }
+                    if is_modifier_vk(vk) {
+                        state.preview = modifier_preview(mods);
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
+                    if mods == 0 && !allowed_without_modifier(vk) {
+                        state.preview = "Include Ctrl, Alt, Shift, Win (or use F1-F24)".to_string();
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
+                    state.result = CaptureResult::Set(HotkeyConfig { modifiers: mods, vk });
+                    close_modal(hwnd, &state.done)
                 }
-                if (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32) && mods == 0 {
-                    return finish(hwnd, state, CaptureResult::Cleared);
-                }
-                if is_modifier_vk(vk) {
-                    state.preview = modifier_preview(mods);
+                WM_KEYUP | WM_SYSKEYUP => {
+                    state.preview = modifier_preview(current_modifiers());
                     let _ = InvalidateRect(Some(hwnd), None, true);
-                    return LRESULT(0);
+                    LRESULT(0)
                 }
-                if mods == 0 && !allowed_without_modifier(vk) {
-                    state.preview = "Include Ctrl, Alt, Shift, Win (or use F1-F24)".to_string();
-                    let _ = InvalidateRect(Some(hwnd), None, true);
-                    return LRESULT(0);
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let rc = client_rect(hwnd);
+                    let pal = DialogPalette::get(state.dark_mode);
+
+                    fill_solid(hdc, rc, pal.bg);
+                    SetBkMode(hdc, TRANSPARENT);
+
+                    let pad_x = scale_px(16, state.dpi);
+                    let old_font = SelectObject(hdc, state.title_font.raw().into());
+                    draw_text(
+                        hdc,
+                        state.title_font.raw(),
+                        pal.fg,
+                        RECT {
+                            left: pad_x,
+                            top: scale_px(28, state.dpi),
+                            right: rc.right - pad_x,
+                            bottom: scale_px(78, state.dpi),
+                        },
+                        &state.preview,
+                        DT_CENTER | DT_WORDBREAK,
+                    );
+                    let hint = format!(
+                        "Current: {}\nBackspace to clear  \u{2022}  Esc to cancel",
+                        state.current_label
+                    );
+                    draw_text(
+                        hdc,
+                        state.body_font.raw(),
+                        pal.muted,
+                        RECT {
+                            left: pad_x,
+                            top: scale_px(84, state.dpi),
+                            right: rc.right - pad_x,
+                            bottom: rc.bottom - scale_px(12, state.dpi),
+                        },
+                        &hint,
+                        DT_CENTER | DT_WORDBREAK,
+                    );
+
+                    SelectObject(hdc, old_font);
+                    let _ = EndPaint(hwnd, &ps);
+                    LRESULT(0)
                 }
-                finish(hwnd, state, CaptureResult::Set(HotkeyConfig { modifiers: mods, vk }))
+                WM_CLOSE => {
+                    state.result = CaptureResult::Cancelled;
+                    close_modal(hwnd, &state.done)
+                }
+                WM_DESTROY => {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    state.done.store(true, Ordering::Release);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-            WM_KEYUP | WM_SYSKEYUP => {
-                state.preview = modifier_preview(current_modifiers());
-                let _ = InvalidateRect(Some(hwnd), None, true);
-                LRESULT(0)
-            }
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-
-                let (bg_color, fg_color, muted_color) = if state.dark_mode {
-                    (COLORREF(0x00202020), COLORREF(0x00FFFFFF), COLORREF(0x00A8A8A8))
-                } else {
-                    (COLORREF(0x00F9F9F9), COLORREF(0x001A1A1A), COLORREF(0x00666666))
-                };
-
-                fill_solid(hdc, rc, bg_color);
-                SetBkMode(hdc, TRANSPARENT);
-
-                let old_font = SelectObject(hdc, state.title_font.into());
-                draw_centered(
-                    hdc,
-                    state.title_font,
-                    fg_color,
-                    RECT { left: 16, top: 28, right: rc.right - 16, bottom: 78 },
-                    &state.preview,
-                );
-                let hint = format!(
-                    "Current: {}\nBackspace to clear  •  Esc to cancel",
-                    state.current_label
-                );
-                draw_centered(
-                    hdc,
-                    state.body_font,
-                    muted_color,
-                    RECT { left: 16, top: 84, right: rc.right - 16, bottom: rc.bottom - 12 },
-                    &hint,
-                );
-
-                SelectObject(hdc, old_font);
-                let _ = EndPaint(hwnd, &ps);
-                LRESULT(0)
-            }
-            WM_CLOSE => finish(hwnd, state, CaptureResult::Cancelled),
-            WM_DESTROY => {
-                state.done.store(true, Ordering::Release);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
-    }
-
-    fn make_font(height: i32, weight: u32) -> HFONT {
-        unsafe {
-            CreateFontW(
-                height,
-                0,
-                0,
-                0,
-                weight as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-                w!("Segoe UI"),
-            )
-        }
+        })
     }
 
     /// Open a centered, modal native Win32 prompt to capture a new hotkey.
     pub fn capture_hotkey(current: Option<HotkeyConfig>) -> CaptureResult {
-        let Ok(hmodule) = (unsafe { GetModuleHandleW(None) }) else {
-            return CaptureResult::Cancelled;
-        };
-        let hinstance: HINSTANCE = hmodule.into();
-
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(dlg_proc),
-            hInstance: hinstance,
-            hIcon: crate::tray::load_app_icon(hinstance, false),
-            hIconSm: crate::tray::load_app_icon(hinstance, true),
-            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-            lpszClassName: DIALOG_CLASS,
-            ..Default::default()
-        };
-        // Ignore ERROR_CLASS_ALREADY_EXISTS on subsequent opens.
-        let _ = unsafe { RegisterClassExW(&wc) };
-
-        // Center on the monitor containing the cursor.
-        let (x, y) = centered_origin(WIN_W, WIN_H);
-
-        let dark_mode = is_dark_mode();
-        let state = Box::new(DialogState {
-            current_label: current
-                .map(|c| c.display_label())
-                .unwrap_or_else(|| "None".to_string()),
-            preview: "Press a key combination...".to_string(),
-            dark_mode,
-            title_font: make_font(-20, FW_SEMIBOLD.0),
-            body_font: make_font(-14, FW_NORMAL.0),
-            result: CaptureResult::Cancelled,
-            done: AtomicBool::new(false),
-        });
-        let state_raw = Box::into_raw(state);
-
-        let Ok(hwnd) = (unsafe {
-            CreateWindowExW(
-                WS_EX_TOPMOST,
-                DIALOG_CLASS,
-                w!("Set Cycle Hotkey"),
-                WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                x,
-                y,
-                WIN_W,
-                WIN_H,
-                None,
-                None,
-                Some(hinstance),
-                Some(state_raw as *const c_void),
-            )
-        }) else {
-            unsafe { drop(Box::from_raw(state_raw)) };
-            return CaptureResult::Cancelled;
-        };
-
-        unsafe {
-            apply_dark_titlebar(hwnd, dark_mode);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            run_modal_loop(&(*state_raw).done);
-        }
-
-        let final_state = unsafe { Box::from_raw(state_raw) };
-        final_state.result
+        run_modal_dialog(
+            DIALOG_CLASS,
+            w!("Set Cycle Hotkey"),
+            dlg_proc,
+            HOTKEY_CLIENT_W,
+            HOTKEY_CLIENT_H,
+            |dpi, dark_mode| DialogState {
+                current_label: current
+                    .map(|c| c.display_label())
+                    .unwrap_or_else(|| "None".to_string()),
+                preview: "Press a key combination...".to_string(),
+                dark_mode,
+                dpi,
+                title_font: OwnedFont::new(-20, dpi, FW_SEMIBOLD.0),
+                body_font: OwnedFont::new(-14, dpi, FW_NORMAL.0),
+                result: CaptureResult::Cancelled,
+                done: AtomicBool::new(false),
+            },
+            |s| &s.done,
+        )
+        .map_or(CaptureResult::Cancelled, |s| s.result)
     }
+
+    // ---- Cycle Devices checklist dialog ----
 
     struct CycleDialogState {
         items: Vec<(String, String, bool)>,
@@ -425,64 +683,39 @@ mod windows_impl {
         hover_clear: bool,
         hover_done: bool,
         dark_mode: bool,
-        body_font: HFONT,
-        check_font: HFONT,
+        dpi: u32,
+        body_font: OwnedFont,
+        check_font: OwnedFont,
         done: AtomicBool,
     }
 
-    impl Drop for CycleDialogState {
-        fn drop(&mut self) {
-            unsafe {
-                if !self.body_font.is_invalid() {
-                    let _ = DeleteObject(self.body_font.into());
-                }
-                if !self.check_font.is_invalid() {
-                    let _ = DeleteObject(self.check_font.into());
-                }
-            }
-        }
-    }
-
-    fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
-        x >= r.left && x < r.right && y >= r.top && y < r.bottom
-    }
-
-    fn cycle_footer_top(item_count: usize) -> i32 {
-        CYCLE_PAD + (item_count.max(1) as i32) * CYCLE_ROW_H
-    }
-
-    fn clear_button_rect(client_h: i32) -> RECT {
-        let top = client_h - CYCLE_FOOTER_H + 10;
-        RECT {
-            left: CYCLE_PAD,
+    fn cycle_button_rects(client_w: i32, client_h: i32, dpi: u32) -> (RECT, RECT) {
+        let pad = scale_px(CYCLE_PAD, dpi);
+        let top = client_h - scale_px(CYCLE_FOOTER_H, dpi) + scale_px(10, dpi);
+        let bottom = top + scale_px(30, dpi);
+        let clear = RECT {
+            left: pad,
             top,
-            right: CYCLE_PAD + 88,
-            bottom: top + 30,
-        }
-    }
-
-    fn done_button_rect(client_w: i32, client_h: i32) -> RECT {
-        let top = client_h - CYCLE_FOOTER_H + 10;
-        RECT {
-            left: client_w - CYCLE_PAD - 76,
+            right: pad + scale_px(88, dpi),
+            bottom,
+        };
+        let done = RECT {
+            left: client_w - pad - scale_px(76, dpi),
             top,
-            right: client_w - CYCLE_PAD,
-            bottom: top + 30,
-        }
+            right: client_w - pad,
+            bottom,
+        };
+        (clear, done)
     }
 
-    fn hit_test_row(x: i32, y: i32, client_w: i32, item_count: usize) -> Option<usize> {
-        if x < CYCLE_PAD || x >= client_w - CYCLE_PAD || y < CYCLE_PAD {
+    fn hit_test_row(x: i32, y: i32, client_w: i32, item_count: usize, dpi: u32) -> Option<usize> {
+        let pad = scale_px(CYCLE_PAD, dpi);
+        let row_h = scale_px(CYCLE_ROW_H, dpi).max(1);
+        if x < pad || x >= client_w - pad || y < pad {
             return None;
         }
-        let idx = ((y - CYCLE_PAD) / CYCLE_ROW_H) as usize;
+        let idx = ((y - pad) / row_h) as usize;
         (idx < item_count).then_some(idx)
-    }
-
-    fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
-        let x = (lparam.0 as u32 & 0xFFFF) as i16 as i32;
-        let y = ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32;
-        (x, y)
     }
 
     unsafe extern "system" fn cycle_dlg_proc(
@@ -491,265 +724,213 @@ mod windows_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_CREATE {
-            let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            return LRESULT(0);
-        }
+        dispatch_state::<CycleDialogState>(hwnd, msg, wparam, lparam, |_| {}, |hwnd, state, msg, wparam, lparam| {
+            match msg {
+                WM_DPICHANGED => handle_dpi_change(hwnd, wparam, lparam, &mut state.dpi, |dpi| {
+                    state.body_font = OwnedFont::new(-14, dpi, FW_NORMAL.0);
+                    state.check_font = OwnedFont::new(-13, dpi, FW_SEMIBOLD.0);
+                }),
+                WM_MOUSEMOVE => {
+                    let rc = client_rect(hwnd);
+                    let (x, y) = lparam_xy(lparam);
+                    let any_starred = state.items.iter().any(|it| it.2);
+                    let (clear_rc, done_rc) = cycle_button_rects(rc.right, rc.bottom, state.dpi);
+                    let new_row = hit_test_row(x, y, rc.right, state.items.len(), state.dpi);
+                    let new_clear = any_starred && pt_in_rect(clear_rc, x, y);
+                    let new_done = pt_in_rect(done_rc, x, y);
 
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CycleDialogState;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let state = &mut *ptr;
-
-        match msg {
-            WM_MOUSEMOVE => {
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                let (x, y) = lparam_xy(lparam);
-                let any_starred = state.items.iter().any(|it| it.2);
-                let new_row = hit_test_row(x, y, rc.right, state.items.len());
-                let new_clear = any_starred && pt_in_rect(clear_button_rect(rc.bottom), x, y);
-                let new_done = pt_in_rect(done_button_rect(rc.right, rc.bottom), x, y);
-
-                if new_row != state.hover_row
-                    || new_clear != state.hover_clear
-                    || new_done != state.hover_done
-                {
-                    state.hover_row = new_row;
-                    state.hover_clear = new_clear;
-                    state.hover_done = new_done;
-                    let _ = InvalidateRect(Some(hwnd), None, true);
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                let (x, y) = lparam_xy(lparam);
-
-                if let Some(idx) = hit_test_row(x, y, rc.right, state.items.len()) {
-                    let (id, name, checked) = &mut state.items[idx];
-                    let starred = settings::toggle_starred(id);
-                    *checked = starred;
-                    log_line(&format!(
-                        "devices: {} '{name}'",
-                        if starred { "starred" } else { "unstarred" }
-                    ));
-                    let _ = InvalidateRect(Some(hwnd), None, true);
-                    return LRESULT(0);
-                }
-
-                let any_starred = state.items.iter().any(|it| it.2);
-                if any_starred && pt_in_rect(clear_button_rect(rc.bottom), x, y) {
-                    settings::clear_starred();
-                    for item in &mut state.items {
-                        item.2 = false;
+                    if new_row != state.hover_row
+                        || new_clear != state.hover_clear
+                        || new_done != state.hover_done
+                    {
+                        state.hover_row = new_row;
+                        state.hover_clear = new_clear;
+                        state.hover_done = new_done;
+                        let _ = InvalidateRect(Some(hwnd), None, true);
                     }
-                    log_line("devices: cleared all starred devices");
-                    let _ = InvalidateRect(Some(hwnd), None, true);
-                    return LRESULT(0);
+                    LRESULT(0)
                 }
+                WM_LBUTTONUP => {
+                    let rc = client_rect(hwnd);
+                    let (x, y) = lparam_xy(lparam);
 
-                if pt_in_rect(done_button_rect(rc.right, rc.bottom), x, y) {
-                    state.done.store(true, Ordering::Release);
-                    let _ = DestroyWindow(hwnd);
-                }
-                LRESULT(0)
-            }
-            WM_KEYDOWN => {
-                let vk = wparam.0 as u16;
-                if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
-                    state.done.store(true, Ordering::Release);
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
+                    if let Some(idx) = hit_test_row(x, y, rc.right, state.items.len(), state.dpi) {
+                        let (id, name, checked) = &mut state.items[idx];
+                        let starred = settings::toggle_starred(id);
+                        *checked = starred;
+                        log_line(&format!(
+                            "devices: {} '{name}'",
+                            if starred { "starred" } else { "unstarred" }
+                        ));
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
 
-                let (bg, fg, muted, hover_bg, border, btn_bg, btn_hover) = if state.dark_mode {
-                    (
-                        COLORREF(0x00202020),
-                        COLORREF(0x00FFFFFF),
-                        COLORREF(0x00A8A8A8),
-                        COLORREF(0x002D2D2D),
-                        COLORREF(0x006E6E6E),
-                        COLORREF(0x002E2E2E),
-                        COLORREF(0x003B3B3B),
-                    )
-                } else {
-                    (
-                        COLORREF(0x00F9F9F9),
-                        COLORREF(0x001A1A1A),
-                        COLORREF(0x00666666),
-                        COLORREF(0x00E8E8E8),
-                        COLORREF(0x008A8A8A),
-                        COLORREF(0x00EBEBEB),
-                        COLORREF(0x00DCDCDC),
-                    )
-                };
-                let accent = COLORREF(0x00D47800);
-                let divider = if state.dark_mode {
-                    COLORREF(0x00333333)
-                } else {
-                    COLORREF(0x00E0E0E0)
-                };
-
-                fill_solid(hdc, rc, bg);
-                SetBkMode(hdc, TRANSPARENT);
-                let old_font = SelectObject(hdc, state.body_font.into());
-
-                if state.items.is_empty() {
-                    draw_centered(
-                        hdc,
-                        state.body_font,
-                        muted,
-                        RECT {
-                            left: CYCLE_PAD,
-                            top: CYCLE_PAD + 8,
-                            right: rc.right - CYCLE_PAD,
-                            bottom: CYCLE_PAD + CYCLE_ROW_H,
-                        },
-                        "No visible playback devices",
-                    );
-                } else {
-                    for (idx, (_, name, checked)) in state.items.iter().enumerate() {
-                        let top = CYCLE_PAD + (idx as i32) * CYCLE_ROW_H;
-                        let row_rc = RECT {
-                            left: CYCLE_PAD,
-                            top,
-                            right: rc.right - CYCLE_PAD,
-                            bottom: top + CYCLE_ROW_H,
-                        };
-                        if state.hover_row == Some(idx) {
-                            fill_solid(hdc, row_rc, hover_bg);
+                    let (clear_rc, done_rc) = cycle_button_rects(rc.right, rc.bottom, state.dpi);
+                    if state.items.iter().any(|it| it.2) && pt_in_rect(clear_rc, x, y) {
+                        settings::clear_starred();
+                        for item in &mut state.items {
+                            item.2 = false;
                         }
+                        log_line("devices: cleared all starred devices");
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
 
-                        let cb_top = top + (CYCLE_ROW_H - 16) / 2;
-                        let cb_rc = RECT {
-                            left: CYCLE_PAD + 8,
-                            top: cb_top,
-                            right: CYCLE_PAD + 24,
-                            bottom: cb_top + 16,
-                        };
-                        if *checked {
-                            fill_solid(hdc, cb_rc, accent);
-                            SelectObject(hdc, state.check_font.into());
-                            SetTextColor(hdc, COLORREF(0x00FFFFFF));
-                            let mut check_rc = cb_rc;
-                            let mut check_w: Vec<u16> = "\u{2713}".encode_utf16().collect();
-                            DrawTextW(
-                                hdc,
-                                &mut check_w,
-                                &mut check_rc,
-                                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                            );
-                        } else {
-                            frame_solid(hdc, cb_rc, border);
-                        }
+                    if pt_in_rect(done_rc, x, y) {
+                        return close_modal(hwnd, &state.done);
+                    }
+                    LRESULT(0)
+                }
+                WM_KEYDOWN => {
+                    let vk = wparam.0 as u16;
+                    if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                        return close_modal(hwnd, &state.done);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let rc = client_rect(hwnd);
+                    let pal = DialogPalette::get(state.dark_mode);
 
-                        SelectObject(hdc, state.body_font.into());
-                        SetTextColor(hdc, fg);
-                        let mut text_rc = RECT {
-                            left: CYCLE_PAD + 34,
-                            top,
-                            right: rc.right - CYCLE_PAD - 8,
-                            bottom: top + CYCLE_ROW_H,
-                        };
-                        let mut label_w: Vec<u16> = name.encode_utf16().collect();
-                        DrawTextW(
+                    fill_solid(hdc, rc, pal.bg);
+                    SetBkMode(hdc, TRANSPARENT);
+                    let old_font = SelectObject(hdc, state.body_font.raw().into());
+
+                    let pad = scale_px(CYCLE_PAD, state.dpi);
+                    let row_h = scale_px(CYCLE_ROW_H, state.dpi);
+                    let footer_h = scale_px(CYCLE_FOOTER_H, state.dpi);
+                    let cb_size = scale_px(16, state.dpi);
+                    let cb_left_off = scale_px(8, state.dpi);
+                    let text_left_off = scale_px(34, state.dpi);
+                    let text_right_pad = scale_px(8, state.dpi);
+
+                    if state.items.is_empty() {
+                        draw_text(
                             hdc,
-                            &mut label_w,
-                            &mut text_rc,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            state.body_font.raw(),
+                            pal.muted,
+                            RECT {
+                                left: pad,
+                                top: pad + scale_px(8, state.dpi),
+                                right: rc.right - pad,
+                                bottom: pad + row_h,
+                            },
+                            "No visible playback devices",
+                            DT_CENTER | DT_WORDBREAK,
+                        );
+                    } else {
+                        for (idx, (_, name, checked)) in state.items.iter().enumerate() {
+                            let top = pad + (idx as i32) * row_h;
+                            if state.hover_row == Some(idx) {
+                                fill_solid(
+                                    hdc,
+                                    RECT {
+                                        left: pad,
+                                        top,
+                                        right: rc.right - pad,
+                                        bottom: top + row_h,
+                                    },
+                                    pal.hover_bg,
+                                );
+                            }
+
+                            let cb_top = top + (row_h - cb_size) / 2;
+                            let cb_rc = RECT {
+                                left: pad + cb_left_off,
+                                top: cb_top,
+                                right: pad + cb_left_off + cb_size,
+                                bottom: cb_top + cb_size,
+                            };
+                            if *checked {
+                                fill_solid(hdc, cb_rc, pal.accent);
+                                draw_text(
+                                    hdc,
+                                    state.check_font.raw(),
+                                    COLORREF(0x00FF_FFFF),
+                                    cb_rc,
+                                    "\u{2713}",
+                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                                );
+                            } else {
+                                frame_solid(hdc, cb_rc, pal.checkbox_border);
+                            }
+
+                            draw_text(
+                                hdc,
+                                state.body_font.raw(),
+                                pal.fg,
+                                RECT {
+                                    left: pad + text_left_off,
+                                    top,
+                                    right: rc.right - pad - text_right_pad,
+                                    bottom: top + row_h,
+                                },
+                                name,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            );
+                        }
+                    }
+
+                    // Footer divider + buttons.
+                    let footer_top = rc.bottom - footer_h;
+                    fill_solid(
+                        hdc,
+                        RECT {
+                            left: 0,
+                            top: footer_top,
+                            right: rc.right,
+                            bottom: footer_top + 1,
+                        },
+                        pal.cycle_divider,
+                    );
+
+                    let (clear_rc, done_rc) = cycle_button_rects(rc.right, rc.bottom, state.dpi);
+                    if state.items.iter().any(|it| it.2) {
+                        draw_button(
+                            hdc,
+                            state.body_font.raw(),
+                            clear_rc,
+                            "Clear all",
+                            state.hover_clear.then_some(pal.hover_bg),
+                            None,
+                            pal.muted,
                         );
                     }
-                }
-
-                // Footer divider + buttons.
-                let footer_top = rc.bottom - CYCLE_FOOTER_H;
-                fill_solid(
-                    hdc,
-                    RECT {
-                        left: 0,
-                        top: footer_top,
-                        right: rc.right,
-                        bottom: footer_top + 1,
-                    },
-                    divider,
-                );
-
-                SelectObject(hdc, state.body_font.into());
-                if state.items.iter().any(|it| it.2) {
-                    let mut clear_rc = clear_button_rect(rc.bottom);
-                    if state.hover_clear {
-                        fill_solid(hdc, clear_rc, hover_bg);
-                    }
-                    SetTextColor(hdc, muted);
-                    let mut clear_w: Vec<u16> = "Clear all".encode_utf16().collect();
-                    DrawTextW(
+                    draw_button(
                         hdc,
-                        &mut clear_w,
-                        &mut clear_rc,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        state.body_font.raw(),
+                        done_rc,
+                        "Done",
+                        Some(if state.hover_done {
+                            pal.btn_hover
+                        } else {
+                            pal.btn_bg
+                        }),
+                        Some(pal.cycle_divider),
+                        pal.fg,
                     );
+
+                    SelectObject(hdc, old_font);
+                    let _ = EndPaint(hwnd, &ps);
+                    LRESULT(0)
                 }
-
-                let mut done_rc = done_button_rect(rc.right, rc.bottom);
-                fill_solid(hdc, done_rc, if state.hover_done { btn_hover } else { btn_bg });
-                frame_solid(hdc, done_rc, divider);
-                SetTextColor(hdc, fg);
-                let mut done_w: Vec<u16> = "Done".encode_utf16().collect();
-                DrawTextW(
-                    hdc,
-                    &mut done_w,
-                    &mut done_rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-
-                SelectObject(hdc, old_font);
-                let _ = EndPaint(hwnd, &ps);
-                LRESULT(0)
+                WM_CLOSE => close_modal(hwnd, &state.done),
+                WM_DESTROY => {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    state.done.store(true, Ordering::Release);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-            WM_CLOSE => {
-                state.done.store(true, Ordering::Release);
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                state.done.store(true, Ordering::Release);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        })
     }
 
     /// Open a modal native Win32 checklist dialog to star/unstar multiple
     /// cycle devices without the menu dismissing after each click.
     pub fn edit_cycle_devices(devices: Vec<(String, String)>) {
-        let Ok(hmodule) = (unsafe { GetModuleHandleW(None) }) else {
-            return;
-        };
-        let hinstance: HINSTANCE = hmodule.into();
-
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(cycle_dlg_proc),
-            hInstance: hinstance,
-            hIcon: crate::tray::load_app_icon(hinstance, false),
-            hIconSm: crate::tray::load_app_icon(hinstance, true),
-            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-            lpszClassName: CYCLE_CLASS,
-            ..Default::default()
-        };
-        let _ = unsafe { RegisterClassExW(&wc) };
-
         let snap = settings::snapshot();
         let items: Vec<(String, String, bool)> = devices
             .into_iter()
@@ -758,60 +939,390 @@ mod windows_impl {
                 (id, name, starred)
             })
             .collect();
+        let client_h = CYCLE_PAD + (items.len().max(1) as i32) * CYCLE_ROW_H + CYCLE_FOOTER_H;
 
-        let client_h = cycle_footer_top(items.len()) + CYCLE_FOOTER_H;
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let ex_style = WS_EX_TOPMOST;
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: CYCLE_CLIENT_W,
-            bottom: client_h,
-        };
-        let _ = unsafe { AdjustWindowRectEx(&mut rect, style, false, ex_style) };
-        let win_w = rect.right - rect.left;
-        let win_h = rect.bottom - rect.top;
-        let (x, y) = centered_origin(win_w, win_h);
+        let _ = run_modal_dialog(
+            CYCLE_CLASS,
+            w!("Cycle Devices"),
+            cycle_dlg_proc,
+            CYCLE_CLIENT_W,
+            client_h,
+            |dpi, dark_mode| CycleDialogState {
+                items,
+                hover_row: None,
+                hover_clear: false,
+                hover_done: false,
+                dark_mode,
+                dpi,
+                body_font: OwnedFont::new(-14, dpi, FW_NORMAL.0),
+                check_font: OwnedFont::new(-13, dpi, FW_SEMIBOLD.0),
+                done: AtomicBool::new(false),
+            },
+            |s| &s.done,
+        );
+    }
 
-        let dark_mode = is_dark_mode();
-        let state = Box::new(CycleDialogState {
-            items,
-            hover_row: None,
-            hover_clear: false,
-            hover_done: false,
-            dark_mode,
-            body_font: make_font(-14, FW_NORMAL.0),
-            check_font: make_font(-13, FW_SEMIBOLD.0),
-            done: AtomicBool::new(false),
-        });
-        let state_raw = Box::into_raw(state);
+    // ---- Set Cycle Delay dialog ----
 
-        let Ok(hwnd) = (unsafe {
-            CreateWindowExW(
-                ex_style,
-                CYCLE_CLASS,
-                w!("Cycle Devices"),
-                style,
-                x,
-                y,
-                win_w,
-                win_h,
-                None,
-                None,
-                Some(hinstance),
-                Some(state_raw as *const c_void),
-            )
-        }) else {
-            unsafe { drop(Box::from_raw(state_raw)) };
-            return;
-        };
+    struct DelayDialogState {
+        input: String,
+        selected_all: bool,
+        caret_visible: bool,
+        error: Option<&'static str>,
+        hover_cancel: bool,
+        hover_save: bool,
+        dark_mode: bool,
+        dpi: u32,
+        value_font: OwnedFont,
+        body_font: OwnedFont,
+        hint_font: OwnedFont,
+        result: Option<u32>,
+        done: AtomicBool,
+    }
 
-        unsafe {
-            apply_dark_titlebar(hwnd, dark_mode);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            run_modal_loop(&(*state_raw).done);
-            drop(Box::from_raw(state_raw));
+    fn delay_input_rect(client_w: i32, dpi: u32) -> RECT {
+        let pad = scale_px(16, dpi);
+        RECT {
+            left: pad,
+            top: scale_px(44, dpi),
+            right: client_w - pad,
+            bottom: scale_px(80, dpi),
         }
+    }
+
+    fn delay_button_rects(client_w: i32, client_h: i32, dpi: u32) -> (RECT, RECT) {
+        let pad = scale_px(16, dpi);
+        let btn_w = scale_px(76, dpi);
+        let btn_h = scale_px(30, dpi);
+        let gap = scale_px(8, dpi);
+        let bottom = client_h - scale_px(14, dpi);
+        let top = bottom - btn_h;
+        let save = RECT {
+            left: client_w - pad - btn_w,
+            top,
+            right: client_w - pad,
+            bottom,
+        };
+        let cancel = RECT {
+            left: save.left - gap - btn_w,
+            top,
+            right: save.left - gap,
+            bottom,
+        };
+        (cancel, save)
+    }
+
+    unsafe fn try_commit_delay(hwnd: HWND, state: &mut DelayDialogState) {
+        if let Some(ms) = settings::parse_delay_ms(&state.input) {
+            state.result = Some(ms);
+            let _ = close_modal(hwnd, &state.done);
+        } else {
+            state.error = Some("Enter a number from 0 to 10 seconds");
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+    }
+
+    unsafe fn reset_caret(hwnd: HWND, state: &mut DelayDialogState) {
+        state.caret_visible = true;
+        let _ = SetTimer(Some(hwnd), TIMER_CARET, CARET_INTERVAL_MS, None);
+    }
+
+    unsafe extern "system" fn delay_dlg_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        dispatch_state::<DelayDialogState>(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            |h| {
+                let _ = SetTimer(Some(h), TIMER_CARET, CARET_INTERVAL_MS, None);
+            },
+            |hwnd, state, msg, wparam, lparam| match msg {
+                WM_TIMER if wparam.0 == TIMER_CARET => {
+                    state.caret_visible = !state.caret_visible;
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                    LRESULT(0)
+                }
+                WM_DPICHANGED => handle_dpi_change(hwnd, wparam, lparam, &mut state.dpi, |dpi| {
+                    state.value_font = OwnedFont::new(-18, dpi, FW_SEMIBOLD.0);
+                    state.body_font = OwnedFont::new(-14, dpi, FW_NORMAL.0);
+                    state.hint_font = OwnedFont::new(-12, dpi, FW_NORMAL.0);
+                }),
+                WM_MOUSEMOVE => {
+                    let rc = client_rect(hwnd);
+                    let (x, y) = lparam_xy(lparam);
+                    let (cancel_rc, save_rc) = delay_button_rects(rc.right, rc.bottom, state.dpi);
+                    let new_cancel = pt_in_rect(cancel_rc, x, y);
+                    let new_save = pt_in_rect(save_rc, x, y);
+                    if new_cancel != state.hover_cancel || new_save != state.hover_save {
+                        state.hover_cancel = new_cancel;
+                        state.hover_save = new_save;
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let rc = client_rect(hwnd);
+                    let (x, y) = lparam_xy(lparam);
+                    let (cancel_rc, save_rc) = delay_button_rects(rc.right, rc.bottom, state.dpi);
+                    if pt_in_rect(delay_input_rect(rc.right, state.dpi), x, y) {
+                        state.selected_all = false;
+                        reset_caret(hwnd, state);
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    } else if pt_in_rect(cancel_rc, x, y) {
+                        state.result = None;
+                        return close_modal(hwnd, &state.done);
+                    } else if pt_in_rect(save_rc, x, y) {
+                        try_commit_delay(hwnd, state);
+                    }
+                    LRESULT(0)
+                }
+                WM_KEYDOWN => {
+                    let vk = wparam.0 as u16;
+                    if vk == VK_ESCAPE.0 {
+                        state.result = None;
+                        return close_modal(hwnd, &state.done);
+                    }
+                    if vk == VK_RETURN.0 {
+                        try_commit_delay(hwnd, state);
+                        return LRESULT(0);
+                    }
+                    if vk == VK_BACK.0 || vk == VK_DELETE.0 {
+                        if state.selected_all {
+                            state.input.clear();
+                            state.selected_all = false;
+                        } else {
+                            state.input.pop();
+                        }
+                        state.error = None;
+                        reset_caret(hwnd, state);
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_CHAR => {
+                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                        let dot_allowed =
+                            ch != '.' || state.selected_all || !state.input.contains('.');
+                        if (ch.is_ascii_digit() || ch == '.') && dot_allowed {
+                            if state.selected_all {
+                                state.input.clear();
+                                state.selected_all = false;
+                            }
+                            if state.input.len() < 5 {
+                                state.input.push(ch);
+                                state.error = None;
+                                reset_caret(hwnd, state);
+                                let _ = InvalidateRect(Some(hwnd), None, true);
+                            }
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let rc = client_rect(hwnd);
+                    let pal = DialogPalette::get(state.dark_mode);
+
+                    fill_solid(hdc, rc, pal.bg);
+                    SetBkMode(hdc, TRANSPARENT);
+                    let old_font = SelectObject(hdc, state.body_font.raw().into());
+
+                    let pad = scale_px(16, state.dpi);
+                    draw_text(
+                        hdc,
+                        state.body_font.raw(),
+                        pal.fg,
+                        RECT {
+                            left: pad,
+                            top: scale_px(16, state.dpi),
+                            right: rc.right - pad,
+                            bottom: scale_px(38, state.dpi),
+                        },
+                        "Switch delay in seconds (0 = instant):",
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+
+                    // Input box.
+                    let box_rc = delay_input_rect(rc.right, state.dpi);
+                    fill_solid(hdc, box_rc, pal.input_bg);
+                    frame_solid(
+                        hdc,
+                        box_rc,
+                        if state.error.is_some() {
+                            pal.err
+                        } else {
+                            pal.accent
+                        },
+                    );
+
+                    SelectObject(hdc, state.value_font.raw().into());
+                    let text_left = box_rc.left + scale_px(10, state.dpi);
+                    let text_right = box_rc.right - scale_px(24, state.dpi);
+                    let mut text_w_px = 0i32;
+                    let wide_val: Vec<u16> = state.input.encode_utf16().collect();
+                    if !wide_val.is_empty() {
+                        let mut sz = SIZE::default();
+                        if GetTextExtentPoint32W(hdc, &wide_val, &mut sz).as_bool() {
+                            text_w_px = sz.cx;
+                        }
+                    }
+
+                    if state.selected_all && text_w_px > 0 {
+                        fill_solid(
+                            hdc,
+                            RECT {
+                                left: text_left - scale_px(2, state.dpi),
+                                top: box_rc.top + scale_px(5, state.dpi),
+                                right: (text_left + text_w_px + scale_px(2, state.dpi))
+                                    .min(text_right),
+                                bottom: box_rc.bottom - scale_px(5, state.dpi),
+                            },
+                            pal.sel_bg,
+                        );
+                    }
+
+                    draw_text(
+                        hdc,
+                        state.value_font.raw(),
+                        pal.fg,
+                        RECT {
+                            left: text_left,
+                            top: box_rc.top,
+                            right: text_right,
+                            bottom: box_rc.bottom,
+                        },
+                        &state.input,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+
+                    if !state.selected_all && state.caret_visible {
+                        let caret_x = (text_left + text_w_px + 1).min(text_right);
+                        fill_solid(
+                            hdc,
+                            RECT {
+                                left: caret_x,
+                                top: box_rc.top + scale_px(7, state.dpi),
+                                right: caret_x + scale_px(2, state.dpi).max(1),
+                                bottom: box_rc.bottom - scale_px(7, state.dpi),
+                            },
+                            pal.fg,
+                        );
+                    }
+
+                    draw_text(
+                        hdc,
+                        state.body_font.raw(),
+                        pal.muted,
+                        RECT {
+                            left: box_rc.right - scale_px(26, state.dpi),
+                            top: box_rc.top,
+                            right: box_rc.right - scale_px(10, state.dpi),
+                            bottom: box_rc.bottom,
+                        },
+                        "s",
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                    );
+
+                    draw_text(
+                        hdc,
+                        state.hint_font.raw(),
+                        if state.error.is_some() {
+                            pal.err
+                        } else {
+                            pal.muted
+                        },
+                        RECT {
+                            left: pad,
+                            top: scale_px(86, state.dpi),
+                            right: rc.right - pad,
+                            bottom: scale_px(106, state.dpi),
+                        },
+                        state
+                            .error
+                            .unwrap_or("Enter to save  \u{2022}  Esc to cancel"),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+
+                    let (cancel_rc, save_rc) = delay_button_rects(rc.right, rc.bottom, state.dpi);
+                    draw_button(
+                        hdc,
+                        state.body_font.raw(),
+                        cancel_rc,
+                        "Cancel",
+                        Some(if state.hover_cancel {
+                            pal.btn_hover
+                        } else {
+                            pal.btn_bg
+                        }),
+                        Some(pal.delay_divider),
+                        pal.fg,
+                    );
+                    draw_button(
+                        hdc,
+                        state.body_font.raw(),
+                        save_rc,
+                        "Save",
+                        Some(if state.hover_save {
+                            pal.save_hover
+                        } else {
+                            pal.accent
+                        }),
+                        None,
+                        COLORREF(0x00FF_FFFF),
+                    );
+
+                    SelectObject(hdc, old_font);
+                    let _ = EndPaint(hwnd, &ps);
+                    LRESULT(0)
+                }
+                WM_CLOSE => {
+                    state.result = None;
+                    close_modal(hwnd, &state.done)
+                }
+                WM_DESTROY => {
+                    let _ = KillTimer(Some(hwnd), TIMER_CARET);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    state.done.store(true, Ordering::Release);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            },
+        )
+    }
+
+    /// Open a centered, modal native Win32 input dialog to configure the gated
+    /// cycle delay in seconds (`0` = instant).
+    pub fn edit_cycle_delay(current_ms: u32) -> Option<u32> {
+        run_modal_dialog(
+            DELAY_CLASS,
+            w!("Set Cycle Delay"),
+            delay_dlg_proc,
+            DELAY_CLIENT_W,
+            DELAY_CLIENT_H,
+            |dpi, dark_mode| DelayDialogState {
+                input: settings::format_delay_secs(current_ms),
+                selected_all: true,
+                caret_visible: true,
+                error: None,
+                hover_cancel: false,
+                hover_save: false,
+                dark_mode,
+                dpi,
+                value_font: OwnedFont::new(-18, dpi, FW_SEMIBOLD.0),
+                body_font: OwnedFont::new(-14, dpi, FW_NORMAL.0),
+                hint_font: OwnedFont::new(-12, dpi, FW_NORMAL.0),
+                result: None,
+                done: AtomicBool::new(false),
+            },
+            |s| &s.done,
+        )
+        .and_then(|s| s.result)
     }
 }

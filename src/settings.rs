@@ -16,6 +16,10 @@ pub const MOD_CTRL_BIT: u32 = 0x0002;
 pub const MOD_SHIFT_BIT: u32 = 0x0004;
 pub const MOD_WIN_BIT: u32 = 0x0008;
 
+/// Maximum configurable gated cycle delay (10 seconds).
+pub const MAX_CYCLE_DELAY_MS: u32 = 10_000;
+const DEFAULT_CYCLE_DELAY_MS: u32 = 2_500;
+
 /// Return human-readable modifier names for a Win32 modifier bitmask.
 pub fn modifier_names(mods: u32) -> Vec<&'static str> {
     [
@@ -67,6 +71,13 @@ pub struct AppSettings {
     /// When enabled, automatically unifies all 3 roles whenever Windows or
     /// another app changes only the Multimedia default and splits roles.
     pub auto_sync_roles: bool,
+    /// When enabled, automatically unifies input (capture) roles whenever an
+    /// external change splits Console/Multimedia/Communications microphones.
+    pub auto_sync_input_roles: bool,
+    /// Show a brief non-focus-stealing toast when cycling devices via hotkey or middle-click.
+    pub show_switch_osd: bool,
+    /// Delay in milliseconds before committing a cycled device (`0` = switch immediately).
+    pub cycle_delay_ms: u32,
     /// Ordered list of starred playback device IDs to cycle through.
     pub starred_devices: Vec<String>,
     /// Playback devices hidden from the main menu (`Shift+Click` to hide).
@@ -80,6 +91,9 @@ impl Default for AppSettings {
         Self {
             update_check_on_startup: true,
             auto_sync_roles: true,
+            auto_sync_input_roles: false,
+            show_switch_osd: true,
+            cycle_delay_ms: DEFAULT_CYCLE_DELAY_MS,
             starred_devices: Vec::new(),
             hidden_devices: Vec::new(),
             cycle_hotkey: None,
@@ -156,20 +170,66 @@ pub fn snapshot() -> AppSettings {
     read(Clone::clone)
 }
 
-pub fn update_check_enabled() -> bool {
-    read(|s| s.update_check_on_startup)
+macro_rules! bool_setting {
+    ($get:ident, $set:ident, $field:ident) => {
+        pub fn $get() -> bool {
+            read(|s| s.$field)
+        }
+        pub fn $set(enabled: bool) {
+            update(|s| s.$field = enabled);
+        }
+    };
 }
 
-pub fn set_update_check_enabled(enabled: bool) {
-    update(|s| s.update_check_on_startup = enabled);
+bool_setting!(update_check_enabled, set_update_check_enabled, update_check_on_startup);
+bool_setting!(auto_sync_roles_enabled, set_auto_sync_roles_enabled, auto_sync_roles);
+bool_setting!(
+    auto_sync_input_roles_enabled,
+    set_auto_sync_input_roles_enabled,
+    auto_sync_input_roles
+);
+bool_setting!(show_switch_osd_enabled, set_show_switch_osd_enabled, show_switch_osd);
+
+pub fn cycle_delay_ms() -> u32 {
+    read(|s| s.cycle_delay_ms.min(MAX_CYCLE_DELAY_MS))
 }
 
-pub fn auto_sync_roles_enabled() -> bool {
-    read(|s| s.auto_sync_roles)
+pub fn set_cycle_delay_ms(ms: u32) {
+    update(|s| s.cycle_delay_ms = ms.min(MAX_CYCLE_DELAY_MS));
 }
 
-pub fn set_auto_sync_roles_enabled(enabled: bool) {
-    update(|s| s.auto_sync_roles = enabled);
+/// Format milliseconds as clean decimal seconds (e.g. `2500` -> `"2.5"`, `3000` -> `"3"`).
+pub fn format_delay_secs(ms: u32) -> String {
+    let clamped = ms.min(MAX_CYCLE_DELAY_MS);
+    let (whole, rem) = (clamped / 1000, clamped % 1000);
+    if rem == 0 {
+        whole.to_string()
+    } else {
+        let frac = format!("{rem:03}");
+        format!("{whole}.{}", frac.trim_end_matches('0'))
+    }
+}
+
+/// Format milliseconds for menu labels (`"0s (instant)"` or `"2.5s"`).
+pub fn format_delay_label(ms: u32) -> String {
+    if ms == 0 {
+        "0s (instant)".to_string()
+    } else {
+        format!("{}s", format_delay_secs(ms))
+    }
+}
+
+/// Parse user-entered seconds (`"0"`, `"1.5"`, `"2.5s"`, etc.) into `0..=MAX_CYCLE_DELAY_MS`.
+pub fn parse_delay_ms(input: &str) -> Option<u32> {
+    let trimmed = input.trim().trim_end_matches(['s', 'S']).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let secs: f64 = trimmed.parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 || secs > (MAX_CYCLE_DELAY_MS as f64 / 1000.0) {
+        return None;
+    }
+    Some(((secs * 1000.0).round() as u32).min(MAX_CYCLE_DELAY_MS))
 }
 
 pub fn cycle_hotkey() -> Option<HotkeyConfig> {
@@ -232,10 +292,14 @@ pub fn unhide_all() {
 }
 
 pub fn is_starred(settings: &AppSettings, device_id: &str) -> bool {
+    star_order(settings, device_id).is_some()
+}
+
+pub fn star_order(settings: &AppSettings, device_id: &str) -> Option<usize> {
     settings
         .starred_devices
         .iter()
-        .any(|id| id.eq_ignore_ascii_case(device_id))
+        .position(|id| id.eq_ignore_ascii_case(device_id))
 }
 
 pub fn is_hidden(settings: &AppSettings, device_id: &str) -> bool {
@@ -245,79 +309,93 @@ pub fn is_hidden(settings: &AppSettings, device_id: &str) -> bool {
         .any(|h| h.id.eq_ignore_ascii_case(device_id))
 }
 
-fn cycle_next(list: &[&str], current: Option<&str>) -> Option<String> {
+fn cycle_next(list: &[String], current: Option<&str>) -> Option<String> {
     if list.len() < 2 {
         return None;
     }
     if let Some(cur) = current {
         if let Some(pos) = list.iter().position(|id| id.eq_ignore_ascii_case(cur)) {
-            return Some(list[(pos + 1) % list.len()].to_string());
+            return Some(list[(pos + 1) % list.len()].clone());
         }
     }
-    Some(list[0].to_string())
+    Some(list[0].clone())
+}
+
+/// Build the ordered list of active device IDs that the cycler walks through.
+pub fn build_cycle_order(
+    active_ids: &[String],
+    current_default_id: Option<&str>,
+    previous_id: Option<&str>,
+    settings: &AppSettings,
+) -> Vec<String> {
+    let find_active = |target: &str| -> Option<String> {
+        active_ids
+            .iter()
+            .find(|id| id.eq_ignore_ascii_case(target))
+            .cloned()
+    };
+
+    // 1. Starred device cycle (preserve the user's starred ordering).
+    let active_starred: Vec<String> = settings
+        .starred_devices
+        .iter()
+        .filter_map(|star| find_active(star))
+        .collect();
+
+    if active_starred.len() >= 2 {
+        return active_starred;
+    }
+
+    // Exactly 1 active starred device: pair it with the current default (or previous/next visible).
+    if active_starred.len() == 1 {
+        let star = &active_starred[0];
+        let active_other = |target: Option<&str>, require_visible: bool| {
+            target
+                .filter(|id| !require_visible || !is_hidden(settings, id))
+                .and_then(find_active)
+                .filter(|id| !id.eq_ignore_ascii_case(star))
+        };
+        let companion = active_other(current_default_id, false)
+            .or_else(|| active_other(previous_id, true))
+            .or_else(|| {
+                active_ids
+                    .iter()
+                    .find(|id| !is_hidden(settings, id) && !id.eq_ignore_ascii_case(star))
+                    .cloned()
+            });
+        if let Some(other) = companion {
+            return vec![star.clone(), other];
+        }
+        return active_starred;
+    }
+
+    // 2. Fallback: toggle between current default and previous device if both are active & visible.
+    if let (Some(cur), Some(prev)) = (current_default_id.and_then(find_active), previous_id) {
+        if !cur.eq_ignore_ascii_case(prev) && !is_hidden(settings, prev) {
+            if let Some(prev_active) = find_active(prev) {
+                return vec![cur, prev_active];
+            }
+        }
+    }
+
+    // 3. Final fallback: all active visible devices.
+    active_ids
+        .iter()
+        .filter(|id| !is_hidden(settings, id))
+        .cloned()
+        .collect()
 }
 
 /// Pick the next device ID to switch to when the user triggers the cycler
 /// (global hotkey or middle-click).
-///
-/// - When 2+ currently active devices are starred, cycles through them in
-///   starred order (wrapping around, skipping disconnected devices).
-/// - Otherwise, falls back to toggling between the current default and
-///   `previous_id` (if still active), or advancing to the next visible device.
 pub fn pick_next_cycle_target(
     active_ids: &[String],
     current_default_id: Option<&str>,
     previous_id: Option<&str>,
     settings: &AppSettings,
 ) -> Option<String> {
-    // 1. Starred device cycle (preserve the user's starred ordering).
-    let active_starred: Vec<&str> = settings
-        .starred_devices
-        .iter()
-        .filter_map(|star| {
-            active_ids
-                .iter()
-                .find(|id| id.eq_ignore_ascii_case(star))
-                .map(String::as_str)
-        })
-        .collect();
-
-    if let Some(next) = cycle_next(&active_starred, current_default_id) {
-        return Some(next);
-    }
-
-    // If exactly 1 active device is starred and it isn't the current default,
-    // jump straight to it; if it IS current, fall back to previous_id.
-    if active_starred.len() == 1 {
-        let star = active_starred[0];
-        if current_default_id
-            .map(|c| !c.eq_ignore_ascii_case(star))
-            .unwrap_or(true)
-        {
-            return Some(star.to_string());
-        }
-    }
-
-    // 2. Fallback: toggle back to the previous device if it's active and visible.
-    if let Some(prev) = previous_id {
-        let is_different = current_default_id
-            .map(|c| !c.eq_ignore_ascii_case(prev))
-            .unwrap_or(true);
-        if is_different && !is_hidden(settings, prev) {
-            if let Some(found) = active_ids.iter().find(|id| id.eq_ignore_ascii_case(prev)) {
-                return Some(found.clone());
-            }
-        }
-    }
-
-    // 3. Final fallback: cycle through all active visible devices.
-    let visible: Vec<&str> = active_ids
-        .iter()
-        .filter(|id| !is_hidden(settings, id))
-        .map(String::as_str)
-        .collect();
-
-    cycle_next(&visible, current_default_id)
+    let order = build_cycle_order(active_ids, current_default_id, previous_id, settings);
+    cycle_next(&order, current_default_id)
 }
 
 /// Convert a Windows virtual-key code into a clean display name.
@@ -452,6 +530,63 @@ mod tests {
         assert_eq!(
             pick_next_cycle_target(&active, Some("b"), None, &settings).as_deref(),
             Some("a")
+        );
+    }
+
+    #[test]
+    fn star_order_pins_starred_devices_first_in_order() {
+        let settings = AppSettings {
+            starred_devices: vec!["d2".into(), "d1".into()],
+            ..Default::default()
+        };
+        assert_eq!(star_order(&settings, "D2"), Some(0));
+        assert_eq!(star_order(&settings, "d1"), Some(1));
+        assert_eq!(star_order(&settings, "d3"), None);
+
+        let mut devices = vec!["d0", "d1", "d2", "d3"];
+        devices.sort_by_key(|id| match star_order(&settings, id) {
+            Some(idx) => (0usize, idx),
+            None => (1usize, 0usize),
+        });
+        assert_eq!(devices, vec!["d2", "d1", "d0", "d3"]);
+    }
+
+    #[test]
+    fn delay_formatting_and_parsing_handles_bounds_and_decimals() {
+        assert_eq!(format_delay_secs(0), "0");
+        assert_eq!(format_delay_secs(2500), "2.5");
+        assert_eq!(format_delay_secs(3000), "3");
+        assert_eq!(format_delay_secs(1250), "1.25");
+
+        assert_eq!(format_delay_label(0), "0s (instant)");
+        assert_eq!(format_delay_label(2500), "2.5s");
+
+        assert_eq!(parse_delay_ms("0"), Some(0));
+        assert_eq!(parse_delay_ms(" 2.5 "), Some(2500));
+        assert_eq!(parse_delay_ms("1.5s"), Some(1500));
+        assert_eq!(parse_delay_ms("10"), Some(10_000));
+        assert_eq!(parse_delay_ms("-1"), None);
+        assert_eq!(parse_delay_ms("10.1"), None);
+        assert_eq!(parse_delay_ms("abc"), None);
+        assert_eq!(parse_delay_ms(""), None);
+    }
+
+    #[test]
+    fn build_cycle_order_handles_single_star_and_two_device_toggle() {
+        let active = vec!["a".into(), "b".into(), "c".into()];
+        let one_star = AppSettings {
+            starred_devices: vec!["b".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            build_cycle_order(&active, Some("c"), None, &one_star),
+            vec!["b", "c"]
+        );
+
+        let no_star = AppSettings::default();
+        assert_eq!(
+            build_cycle_order(&active, Some("a"), Some("c"), &no_star),
+            vec!["a", "c"]
         );
     }
 }

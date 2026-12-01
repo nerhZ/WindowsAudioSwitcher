@@ -35,8 +35,8 @@ mod windows_impl {
         VK_CONTROL, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
-        NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+        NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -45,8 +45,8 @@ mod windows_impl {
         RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenuEx,
         TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR,
         LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-        MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+        MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOWNORMAL,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
         TRACK_POPUP_MENU_FLAGS, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
         WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
         WS_EX_TOOLWINDOW, WS_POPUP,
@@ -56,6 +56,7 @@ mod windows_impl {
     use crate::autostart;
     use crate::hotkey::{self, CaptureResult};
     use crate::log::log_line;
+    use crate::osd;
     use crate::settings::{self, HotkeyConfig};
     use crate::updater::{self, ManualCheckResult};
 
@@ -72,6 +73,7 @@ mod windows_impl {
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_UPDATE_TOOLTIP: u32 = WM_APP + 2;
     const WM_SHOW_BALLOON: u32 = WM_APP + 3;
+    const WM_COMMIT_CYCLE: u32 = WM_APP + 4;
 
     // Menu command IDs (non-overlapping ranges).
     const CMD_AUTOSTART: u32 = 1;
@@ -82,6 +84,11 @@ mod windows_impl {
     const CMD_EDIT_CYCLE_DEVICES: u32 = 6;
     const CMD_UNHIDE_ALL: u32 = 7;
     const CMD_QUIT: u32 = 8;
+    const CMD_AUTO_SYNC_INPUT_ROLES: u32 = 9;
+    const CMD_SHOW_SWITCH_OSD: u32 = 10;
+    const CMD_OPEN_SOUND_SETTINGS: u32 = 11;
+    const CMD_OPEN_VOLUME_MIXER: u32 = 12;
+    const CMD_SET_CYCLE_DELAY: u32 = 13;
 
     const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(2);
 
@@ -91,6 +98,23 @@ mod windows_impl {
     struct BalloonPayload {
         title: String,
         body: String,
+    }
+
+    struct PendingCycle {
+        candidates: Vec<(String, String)>,
+        index: usize,
+        initial_default_id: Option<String>,
+    }
+
+    impl PendingCycle {
+        fn current(&self) -> Option<(&str, &str, bool)> {
+            let (id, name) = self.candidates.get(self.index)?;
+            let is_current = self
+                .initial_default_id
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(id));
+            Some((id, name, is_current))
+        }
     }
 
     struct TrayState {
@@ -106,11 +130,14 @@ mod windows_impl {
         previous_device_id: Option<String>,
         last_known_default_id: Option<String>,
         last_auto_sync: Option<(String, Instant)>,
+        last_auto_sync_input: Option<(String, Instant)>,
+        pending_cycle: Option<PendingCycle>,
         audio: Option<AudioEngine>,
     }
 
     impl Drop for TrayState {
         fn drop(&mut self) {
+            self.cancel_pending_cycle();
             self.unregister_hotkey();
             self.remove_tray_icon();
         }
@@ -201,33 +228,58 @@ mod windows_impl {
             }
         }
 
-        /// When enabled, unify Console/Multimedia/Communications whenever an
-        /// external change (e.g. Bluetooth reconnect or Windows flyout) leaves
-        /// the three roles pointing at different endpoints.
-        fn sync_split_roles_if_needed(&mut self) {
-            if !settings::auto_sync_roles_enabled() {
+        /// Unify split Console/Multimedia/Communications roles for render
+        /// (`input = false`) or capture (`input = true`) endpoints.
+        fn sync_split_roles(&mut self, input: bool) {
+            let enabled = if input {
+                settings::auto_sync_input_roles_enabled()
+            } else {
+                settings::auto_sync_roles_enabled()
+            };
+            if !enabled {
                 return;
             }
             let Some(engine) = &self.audio else {
                 return;
             };
-            let Some(target_id) = engine.split_role_target() else {
+            let target = if input {
+                engine.split_input_role_target()
+            } else {
+                engine.split_role_target()
+            };
+            let Some(target_id) = target else {
                 return;
             };
-            if let Some((last_id, when)) = &self.last_auto_sync {
-                if last_id.eq_ignore_ascii_case(&target_id) && when.elapsed() < AUTO_SYNC_COOLDOWN {
-                    return;
-                }
+            let cooldown = if input {
+                &mut self.last_auto_sync_input
+            } else {
+                &mut self.last_auto_sync
+            };
+            if within_cooldown(cooldown, &target_id) {
+                return;
             }
-            self.last_auto_sync = Some((target_id.clone(), Instant::now()));
-            match engine.set_default(&target_id) {
+            *cooldown = Some((target_id.clone(), Instant::now()));
+            let res = if input {
+                engine.set_default_input(&target_id)
+            } else {
+                engine.set_default(&target_id)
+            };
+            let label = if input { "split input roles" } else { "split roles" };
+            match res {
                 Ok(_) => {
-                    self.record_active_default(&target_id);
-                    log_line("audio: auto-synced split roles");
-                    self.refresh_tooltip();
+                    log_line(&format!("audio: auto-synced {label}"));
+                    if !input {
+                        self.record_active_default(&target_id);
+                        self.refresh_tooltip();
+                    }
                 }
-                Err(err) => log_line(&format!("audio: auto-sync split roles failed: {err}")),
+                Err(err) => log_line(&format!("audio: auto-sync {label} failed: {err}")),
             }
+        }
+
+        fn sync_all_split_roles(&mut self) {
+            self.sync_split_roles(false);
+            self.sync_split_roles(true);
         }
 
         fn show_balloon(&self, title: &str, body: &str) {
@@ -282,87 +334,202 @@ mod windows_impl {
             }
         }
 
-        fn switch_to_device(&mut self, target_id: &str, target_name: &str, current_id: Option<&str>) {
+        fn switch_to_device(
+            &mut self,
+            target_id: &str,
+            target_name: &str,
+            current_id: Option<&str>,
+        ) -> bool {
             let Some(engine) = &self.audio else {
-                return;
+                return false;
             };
             if let Err(err) = engine.set_default(target_id) {
                 log_line(&format!("audio: switch to '{target_name}' failed: {err}"));
-                return;
+                return false;
             }
             if let Some(cur) = current_id {
                 self.record_active_default(cur);
             }
             self.record_active_default(target_id);
             self.refresh_tooltip();
+            true
         }
 
-        /// Cycle to the next starred device (or toggle last 2 / next visible
-        /// device if fewer than 2 active devices are starred).
-        fn cycle_device(&mut self) {
+        fn cancel_pending_cycle(&mut self) {
+            self.pending_cycle = None;
+            osd::hide();
+        }
+
+        fn build_cycle_candidates(&self) -> Option<PendingCycle> {
             let devices = self
                 .audio
                 .as_ref()
                 .and_then(|e| e.list_devices().ok())
                 .unwrap_or_default();
             if devices.len() < 2 {
-                return;
+                return None;
             }
 
             let active_ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
             let current_default = current_default_id(&devices);
-
             let snap = settings::snapshot();
-            let Some(next_id) = settings::pick_next_cycle_target(
+            let ordered_ids = settings::build_cycle_order(
                 &active_ids,
                 current_default.as_deref(),
                 self.previous_device_id.as_deref(),
                 &snap,
-            ) else {
+            );
+            let candidates: Vec<(String, String)> = ordered_ids
+                .into_iter()
+                .filter_map(|id| {
+                    devices
+                        .iter()
+                        .find(|d| d.id.eq_ignore_ascii_case(&id))
+                        .map(|d| (d.id.clone(), d.name.clone()))
+                })
+                .collect();
+            if candidates.len() < 2 {
+                return None;
+            }
+
+            let index = current_default
+                .as_deref()
+                .and_then(|cur| {
+                    candidates
+                        .iter()
+                        .position(|(id, _)| id.eq_ignore_ascii_case(cur))
+                        .map(|pos| (pos + 1) % candidates.len())
+                })
+                .unwrap_or(0);
+
+            Some(PendingCycle {
+                candidates,
+                index,
+                initial_default_id: current_default,
+            })
+        }
+
+        /// Cycle to the next starred device (or toggle last 2 / next visible
+        /// device if fewer than 2 active devices are starred). When `cycle_delay_ms > 0`,
+        /// previews the selection in the OSD and commits once the countdown expires.
+        fn cycle_device(&mut self) {
+            if self.dialog_open {
+                return;
+            }
+            let delay_ms = settings::cycle_delay_ms();
+            if delay_ms == 0 {
+                self.cancel_pending_cycle();
+                let Some(pending) = self.build_cycle_candidates() else {
+                    return;
+                };
+                let total = pending.candidates.len();
+                let (target_id, target_name) = &pending.candidates[pending.index];
+                if self.switch_to_device(
+                    target_id,
+                    target_name,
+                    pending.initial_default_id.as_deref(),
+                ) && settings::show_switch_osd_enabled()
+                {
+                    osd::show_instant(target_name, pending.index, total);
+                }
+                return;
+            }
+
+            if let Some(pending) = &mut self.pending_cycle {
+                pending.index = (pending.index + 1) % pending.candidates.len();
+            } else {
+                let Some(pending) = self.build_cycle_candidates() else {
+                    return;
+                };
+                self.pending_cycle = Some(pending);
+            }
+
+            if let Some(pending) = &self.pending_cycle {
+                if let Some((_, target_name, is_current)) = pending.current() {
+                    osd::show_pending(
+                        target_name,
+                        pending.index,
+                        pending.candidates.len(),
+                        is_current,
+                        delay_ms,
+                        self.hwnd.0 as usize,
+                        WM_COMMIT_CYCLE,
+                    );
+                }
+            }
+        }
+
+        fn commit_pending_cycle(&mut self) {
+            let Some(pending) = self.pending_cycle.take() else {
                 return;
             };
-
-            if let Some(target) = devices
-                .iter()
-                .find(|d| d.id.eq_ignore_ascii_case(&next_id))
-            {
-                self.switch_to_device(&target.id, &target.name, current_default.as_deref());
+            let Some((target_id, target_name, is_current)) = pending.current() else {
+                osd::hide();
+                return;
+            };
+            if is_current {
+                osd::hide();
+                return;
             }
+            if self.switch_to_device(
+                target_id,
+                target_name,
+                pending.initial_default_id.as_deref(),
+            ) && settings::show_switch_osd_enabled()
+            {
+                osd::show_confirmed(target_name, pending.index, pending.candidates.len());
+            } else {
+                osd::hide();
+            }
+        }
+
+        fn run_dialog(&mut self, f: impl FnOnce(&mut Self)) {
+            if self.dialog_open {
+                return;
+            }
+            self.cancel_pending_cycle();
+            self.dialog_open = true;
+            f(self);
+            self.dialog_open = false;
         }
 
         fn open_hotkey_dialog(&mut self) {
-            if self.dialog_open {
-                return;
-            }
-            self.dialog_open = true;
-            // Temporarily unregister so pressing the existing hotkey doesn't
-            // trigger a device cycle while the user is re-binding it.
-            let existing = settings::cycle_hotkey();
-            self.unregister_hotkey();
+            self.run_dialog(|this| {
+                // Temporarily unregister so pressing the existing hotkey doesn't
+                // trigger a device cycle while the user is re-binding it.
+                let existing = settings::cycle_hotkey();
+                this.unregister_hotkey();
 
-            match hotkey::capture_hotkey(existing) {
-                CaptureResult::Set(hk) => {
-                    settings::set_cycle_hotkey(Some(hk));
-                    self.apply_hotkey(Some(hk), true);
+                match hotkey::capture_hotkey(existing) {
+                    CaptureResult::Set(hk) => {
+                        settings::set_cycle_hotkey(Some(hk));
+                        this.apply_hotkey(Some(hk), true);
+                    }
+                    CaptureResult::Cleared => {
+                        settings::set_cycle_hotkey(None);
+                        log_line("hotkey: cleared");
+                    }
+                    CaptureResult::Cancelled => {
+                        this.apply_hotkey(existing, false);
+                    }
                 }
-                CaptureResult::Cleared => {
-                    settings::set_cycle_hotkey(None);
-                    log_line("hotkey: cleared");
-                }
-                CaptureResult::Cancelled => {
-                    self.apply_hotkey(existing, false);
-                }
-            }
-            self.dialog_open = false;
+            });
         }
 
         fn open_cycle_devices_dialog(&mut self, devices: Vec<(String, String)>) {
-            if self.dialog_open {
-                return;
-            }
-            self.dialog_open = true;
-            hotkey::edit_cycle_devices(devices);
-            self.dialog_open = false;
+            self.run_dialog(|_| hotkey::edit_cycle_devices(devices));
+        }
+
+        fn open_cycle_delay_dialog(&mut self) {
+            self.run_dialog(|_| {
+                if let Some(ms) = hotkey::edit_cycle_delay(settings::cycle_delay_ms()) {
+                    settings::set_cycle_delay_ms(ms);
+                    log_line(&format!(
+                        "cycle delay: set to {}",
+                        settings::format_delay_label(ms)
+                    ));
+                }
+            });
         }
 
         fn show_context_menu(&mut self) {
@@ -372,6 +539,7 @@ mod windows_impl {
                 }
                 return;
             }
+            self.cancel_pending_cycle();
             self.menu_open = true;
 
             let devices = self
@@ -392,10 +560,14 @@ mod windows_impl {
                 self.record_active_default(id);
             }
 
-            let visible_devices: Vec<&AudioDevice> = devices
+            let mut visible_devices: Vec<&AudioDevice> = devices
                 .iter()
                 .filter(|d| !settings::is_hidden(&snap, &d.id))
                 .collect();
+            visible_devices.sort_by_key(|d| match settings::star_order(&snap, &d.id) {
+                Some(idx) => (0usize, idx),
+                None => (1usize, 0usize),
+            });
 
             // Hidden entries: prefer live friendly name, fall back to saved name.
             let hidden_entries: Vec<(String, String)> = snap
@@ -440,7 +612,7 @@ mod windows_impl {
                         };
                         append_checked(
                             hmenu,
-                            (CMD_DEVICE_BASE + idx as u32) as usize,
+                            CMD_DEVICE_BASE + idx as u32,
                             &label,
                             device.is_default(),
                         );
@@ -453,21 +625,33 @@ mod windows_impl {
                 if let Ok(settings_menu) = CreatePopupMenu() {
                     append_checked(
                         settings_menu,
-                        CMD_AUTOSTART as usize,
+                        CMD_AUTOSTART,
                         "Start with Windows",
                         autostart::is_enabled(),
                     );
                     append_checked(
                         settings_menu,
-                        CMD_UPDATE_CHECK_STARTUP as usize,
+                        CMD_UPDATE_CHECK_STARTUP,
                         "Check for updates on startup",
                         snap.update_check_on_startup,
                     );
                     append_checked(
                         settings_menu,
-                        CMD_AUTO_SYNC_ROLES as usize,
+                        CMD_AUTO_SYNC_ROLES,
                         "Auto-sync split roles",
                         snap.auto_sync_roles,
+                    );
+                    append_checked(
+                        settings_menu,
+                        CMD_AUTO_SYNC_INPUT_ROLES,
+                        "Auto-sync split input roles",
+                        snap.auto_sync_input_roles,
+                    );
+                    append_checked(
+                        settings_menu,
+                        CMD_SHOW_SWITCH_OSD,
+                        "Show switch indicator",
+                        snap.show_switch_osd,
                     );
 
                     append_sep(settings_menu);
@@ -476,38 +660,29 @@ mod windows_impl {
                         Some(hk) => format!("Cycle hotkey: {}...", hk.display_label()),
                         None => "Cycle hotkey: None...".to_string(),
                     };
-                    append_str(settings_menu, MF_STRING, CMD_SET_HOTKEY as usize, &hk_label);
+                    append_item(settings_menu, CMD_SET_HOTKEY, &hk_label);
 
                     let star_title = if snap.starred_devices.is_empty() {
                         "Cycle devices...".to_string()
                     } else {
                         format!("Cycle devices ({})...", snap.starred_devices.len())
                     };
-                    append_str(
-                        settings_menu,
-                        MF_STRING,
-                        CMD_EDIT_CYCLE_DEVICES as usize,
-                        &star_title,
+                    append_item(settings_menu, CMD_EDIT_CYCLE_DEVICES, &star_title);
+
+                    let delay_title = format!(
+                        "Cycle delay: {}...",
+                        settings::format_delay_label(snap.cycle_delay_ms)
                     );
+                    append_item(settings_menu, CMD_SET_CYCLE_DELAY, &delay_title);
 
                     // Hidden devices submenu - only shown when >= 1 device is hidden.
                     if !hidden_entries.is_empty() {
                         if let Ok(hidden_menu) = CreatePopupMenu() {
                             for (idx, (_, label)) in hidden_entries.iter().enumerate() {
-                                append_str(
-                                    hidden_menu,
-                                    MF_STRING,
-                                    (CMD_UNHIDE_BASE + idx as u32) as usize,
-                                    label,
-                                );
+                                append_item(hidden_menu, CMD_UNHIDE_BASE + idx as u32, label);
                             }
                             append_sep(hidden_menu);
-                            append_str(
-                                hidden_menu,
-                                MF_STRING,
-                                CMD_UNHIDE_ALL as usize,
-                                "Show all hidden devices",
-                            );
+                            append_item(hidden_menu, CMD_UNHIDE_ALL, "Show all hidden devices");
                             append_submenu(
                                 settings_menu,
                                 hidden_menu,
@@ -517,10 +692,13 @@ mod windows_impl {
                     }
 
                     append_sep(settings_menu);
-                    append_str(
+                    append_item(settings_menu, CMD_OPEN_SOUND_SETTINGS, "Sound settings");
+                    append_item(settings_menu, CMD_OPEN_VOLUME_MIXER, "Volume mixer");
+
+                    append_sep(settings_menu);
+                    append_item(
                         settings_menu,
-                        MF_STRING,
-                        CMD_CHECK_UPDATES_NOW as usize,
+                        CMD_CHECK_UPDATES_NOW,
                         &format!("Check for updates now (v{})", env!("CARGO_PKG_VERSION")),
                     );
 
@@ -528,7 +706,7 @@ mod windows_impl {
                 }
 
                 // 3. Quit.
-                append_str(hmenu, MF_STRING, CMD_QUIT as usize, "Quit");
+                append_item(hmenu, CMD_QUIT, "Quit");
             }
 
             let (x, y, align_flags) = clamped_menu_anchor();
@@ -575,24 +753,39 @@ mod windows_impl {
                     }
                 }
                 CMD_UPDATE_CHECK_STARTUP => {
-                    let next = !settings::update_check_enabled();
-                    settings::set_update_check_enabled(next);
-                    log_line(&format!(
-                        "update check on startup: {}",
-                        if next { "enabled" } else { "disabled" }
-                    ));
+                    toggle_setting(
+                        "update check on startup",
+                        settings::update_check_enabled,
+                        settings::set_update_check_enabled,
+                    );
                 }
                 CMD_AUTO_SYNC_ROLES => {
-                    let next = !settings::auto_sync_roles_enabled();
-                    settings::set_auto_sync_roles_enabled(next);
-                    log_line(&format!(
-                        "auto-sync split roles: {}",
-                        if next { "enabled" } else { "disabled" }
-                    ));
-                    if next {
-                        self.sync_split_roles_if_needed();
+                    if toggle_setting(
+                        "auto-sync split roles",
+                        settings::auto_sync_roles_enabled,
+                        settings::set_auto_sync_roles_enabled,
+                    ) {
+                        self.sync_split_roles(false);
                     }
                 }
+                CMD_AUTO_SYNC_INPUT_ROLES => {
+                    if toggle_setting(
+                        "auto-sync split input roles",
+                        settings::auto_sync_input_roles_enabled,
+                        settings::set_auto_sync_input_roles_enabled,
+                    ) {
+                        self.sync_split_roles(true);
+                    }
+                }
+                CMD_SHOW_SWITCH_OSD => {
+                    toggle_setting(
+                        "switch indicator",
+                        settings::show_switch_osd_enabled,
+                        settings::set_show_switch_osd_enabled,
+                    );
+                }
+                CMD_OPEN_SOUND_SETTINGS => open_uri(w!("ms-settings:sound")),
+                CMD_OPEN_VOLUME_MIXER => open_uri(w!("ms-settings:apps-volume")),
                 CMD_SET_HOTKEY => {
                     self.open_hotkey_dialog();
                 }
@@ -602,6 +795,9 @@ mod windows_impl {
                         .map(|d| (d.id.clone(), d.name.clone()))
                         .collect();
                     self.open_cycle_devices_dialog(list);
+                }
+                CMD_SET_CYCLE_DELAY => {
+                    self.open_cycle_delay_dialog();
                 }
                 CMD_UNHIDE_ALL => {
                     settings::unhide_all();
@@ -673,6 +869,27 @@ mod windows_impl {
         }
     }
 
+    fn within_cooldown(last: &Option<(String, Instant)>, target_id: &str) -> bool {
+        matches!(
+            last,
+            Some((last_id, when))
+                if last_id.eq_ignore_ascii_case(target_id) && when.elapsed() < AUTO_SYNC_COOLDOWN
+        )
+    }
+
+    fn open_uri(uri: PCWSTR) {
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                uri,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
     fn post_msg(hwnd_raw: usize, msg: u32, lparam: isize) {
         unsafe {
             let _ = PostMessageW(
@@ -689,6 +906,13 @@ mod windows_impl {
             .iter()
             .find(|d| d.is_default() || d.is_default_console)
             .map(|d| d.id.clone())
+    }
+
+    fn toggle_setting(label: &str, get: fn() -> bool, set: fn(bool)) -> bool {
+        let next = !get();
+        set(next);
+        log_line(&format!("{label}: {}", if next { "enabled" } else { "disabled" }));
+        next
     }
 
     fn toggle_star_and_log(device: &AudioDevice) {
@@ -722,9 +946,13 @@ mod windows_impl {
         let _ = AppendMenuW(hmenu, flags, id, PCWSTR(wide.as_ptr()));
     }
 
-    unsafe fn append_checked(hmenu: HMENU, id: usize, text: &str, checked: bool) {
+    unsafe fn append_item(hmenu: HMENU, id: u32, text: &str) {
+        append_str(hmenu, MF_STRING, id as usize, text);
+    }
+
+    unsafe fn append_checked(hmenu: HMENU, id: u32, text: &str, checked: bool) {
         let flag = if checked { MF_CHECKED } else { MF_UNCHECKED };
-        append_str(hmenu, MF_STRING | flag, id, text);
+        append_str(hmenu, MF_STRING | flag, id as usize, text);
     }
 
     unsafe fn append_sep(hmenu: HMENU) {
@@ -852,7 +1080,7 @@ mod windows_impl {
                     return LRESULT(0);
                 }
                 WM_UPDATE_TOOLTIP => {
-                    state.sync_split_roles_if_needed();
+                    state.sync_all_split_roles();
                     state.refresh_tooltip();
                     return LRESULT(0);
                 }
@@ -862,6 +1090,10 @@ mod windows_impl {
                         let payload = Box::from_raw(payload_ptr);
                         state.show_balloon(&payload.title, &payload.body);
                     }
+                    return LRESULT(0);
+                }
+                WM_COMMIT_CYCLE => {
+                    state.commit_pending_cycle();
                     return LRESULT(0);
                 }
                 WM_SETTINGCHANGE => {
@@ -951,6 +1183,8 @@ mod windows_impl {
             previous_device_id: None,
             last_known_default_id: None,
             last_auto_sync: None,
+            last_auto_sync_input: None,
+            pending_cycle: None,
             audio,
         });
         let state_raw = Box::into_raw(state);
@@ -986,7 +1220,7 @@ mod windows_impl {
             let state = &mut *state_raw;
 
             // Unify any split roles present at logon, then sync the tooltip.
-            state.sync_split_roles_if_needed();
+            state.sync_all_split_roles();
             state.refresh_tooltip();
             if let Some(engine) = &mut state.audio {
                 if let Err(err) = engine.register_change_callback(move || {

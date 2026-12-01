@@ -53,11 +53,19 @@ impl AudioEngine {
         None
     }
 
+    pub fn split_input_role_target(&self) -> Option<String> {
+        None
+    }
+
     pub fn list_devices(&self) -> Result<Vec<AudioDevice>, String> {
         Err("Windows Audio Switcher requires Windows".to_string())
     }
 
     pub fn set_default(&self, _device_id: &str) -> Result<(), String> {
+        Err("Windows Audio Switcher requires Windows".to_string())
+    }
+
+    pub fn set_default_input(&self, _device_id: &str) -> Result<(), String> {
         Err("Windows Audio Switcher requires Windows".to_string())
     }
 }
@@ -81,7 +89,7 @@ mod windows_impl {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
-        eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
+        eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
         IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
         MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
     };
@@ -151,7 +159,9 @@ mod windows_impl {
             role: ERole,
             _id: &PCWSTR,
         ) -> CoreResult<()> {
-            if flow == eRender && (role == eConsole || role == eMultimedia || role == eCommunications) {
+            if (flow == eRender || flow == eCapture)
+                && (role == eConsole || role == eMultimedia || role == eCommunications)
+            {
                 (self.on_change)();
             }
             Ok(())
@@ -228,7 +238,18 @@ mod windows_impl {
         /// returns the Multimedia (or Console) default ID to unify them onto;
         /// returns `None` when all roles already agree.
         pub fn split_role_target(&self) -> Option<String> {
-            let defaults = current_defaults(&self.enumerator);
+            self.split_role_target_for(eRender)
+        }
+
+        /// If the three capture (input) roles currently point at different
+        /// endpoints, returns the Multimedia (or Console) default ID to unify
+        /// them onto; returns `None` when all roles already agree.
+        pub fn split_input_role_target(&self) -> Option<String> {
+            self.split_role_target_for(eCapture)
+        }
+
+        fn split_role_target_for(&self, flow: EDataFlow) -> Option<String> {
+            let defaults = current_defaults(&self.enumerator, flow);
             let target = defaults.multimedia.as_deref().or(defaults.console.as_deref())?;
             (!defaults.all_match(target)).then(|| target.to_string())
         }
@@ -240,7 +261,7 @@ mod windows_impl {
             let count =
                 unsafe { collection.GetCount() }.map_err(|err| format!("GetCount: {err}"))?;
 
-            let defaults = current_defaults(&self.enumerator);
+            let defaults = current_defaults(&self.enumerator, eRender);
 
             let mut devices = Vec::with_capacity(count as usize);
             for index in 0..count {
@@ -259,9 +280,17 @@ mod windows_impl {
         }
 
         pub fn set_default(&self, device_id: &str) -> Result<(), String> {
+            self.set_default_for_flow(eRender, device_id)
+        }
+
+        pub fn set_default_input(&self, device_id: &str) -> Result<(), String> {
+            self.set_default_for_flow(eCapture, device_id)
+        }
+
+        fn set_default_for_flow(&self, flow: EDataFlow, device_id: &str) -> Result<(), String> {
             policyconfig::set_default_for_all_roles(device_id)
                 .map_err(|err| format!("IPolicyConfig::SetDefaultEndpoint: {err}"))?;
-            if current_defaults(&self.enumerator).all_match(device_id) {
+            if current_defaults(&self.enumerator, flow).all_match(device_id) {
                 Ok(())
             } else {
                 Err("default endpoint roles diverged after switching".to_string())
@@ -332,15 +361,15 @@ mod windows_impl {
         }
     }
 
-    fn current_defaults(enumerator: &IMMDeviceEnumerator) -> RoleDefaults {
-        fn one(enumerator: &IMMDeviceEnumerator, role: ERole) -> Option<String> {
-            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) }.ok()?;
+    fn current_defaults(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> RoleDefaults {
+        fn one(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
+            let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }.ok()?;
             device_id(&device).ok()
         }
         RoleDefaults {
-            console: one(enumerator, eConsole),
-            multimedia: one(enumerator, eMultimedia),
-            communications: one(enumerator, eCommunications),
+            console: one(enumerator, flow, eConsole),
+            multimedia: one(enumerator, flow, eMultimedia),
+            communications: one(enumerator, flow, eCommunications),
         }
     }
 
