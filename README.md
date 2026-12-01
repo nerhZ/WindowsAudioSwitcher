@@ -5,7 +5,9 @@ A pure-Rust native Win32 tray app that makes Windows switch every audio default 
 Prefer a faster switch? Left or right click the tray icon, middle-click to toggle, or bind a custom global hotkey to cycle through your starred devices. Installed copies auto-update from GitHub Releases.
 
 ![Image of running application, with tray context menu](screenshots/image_1.png)
+
 Preview of device cycler through hotkey, with timed notification for confirming change (or switching again before switch takes place).
+
 ![Image of device cycler](screenshots/image.png)
 ## Why was it built?
 
