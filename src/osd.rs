@@ -54,8 +54,8 @@ mod windows_impl {
     };
 
     use crate::hotkey::{
-        client_rect, cursor_monitor_dpi, dispatch_state, draw_text, dwm_set, fill_solid,
-        frame_solid, is_dark_mode, scale_px, OwnedFont,
+        accent_colors, client_rect, cursor_monitor_dpi, dispatch_state, draw_text, dwm_set,
+        fill_solid, frame_solid, is_dark_mode, scale_px, OwnedFont,
     };
 
     const OSD_CLASS: PCWSTR = w!("WindowsAudioSwitcherOsdWnd");
@@ -86,6 +86,7 @@ mod windows_impl {
         is_current: bool,
         mode: OsdMode,
         dark_mode: bool,
+        accent: COLORREF,
         rounded_dwm: bool,
         dpi: u32,
         font: OwnedFont,
@@ -97,7 +98,6 @@ mod windows_impl {
         fg: COLORREF,
         muted: COLORREF,
         border: COLORREF,
-        accent: COLORREF,
         dot_inactive: COLORREF,
         track: COLORREF,
     }
@@ -108,7 +108,6 @@ mod windows_impl {
             fg: COLORREF(0x00FF_FFFF),
             muted: COLORREF(0x009E_9E9E),
             border: COLORREF(0x0045_4545),
-            accent: COLORREF(0x00FF_C24C),
             dot_inactive: COLORREF(0x005C_5C5C),
             track: COLORREF(0x0034_3434),
         };
@@ -118,7 +117,6 @@ mod windows_impl {
             fg: COLORREF(0x001A_1A1A),
             muted: COLORREF(0x0066_6666),
             border: COLORREF(0x00CC_CCCC),
-            accent: COLORREF(0x00D4_7800),
             dot_inactive: COLORREF(0x00B8_B8B8),
             track: COLORREF(0x00E4_E4E4),
         };
@@ -224,7 +222,7 @@ mod windows_impl {
         let bar_color = if state.is_current {
             pal.muted
         } else {
-            pal.accent
+            state.accent
         };
         let is_pending = matches!(state.mode, OsdMode::Pending { .. });
         let progress_h = if is_pending {
@@ -462,6 +460,7 @@ mod windows_impl {
     ) {
         let dpi = cursor_monitor_dpi();
         let dark_mode = is_dark_mode();
+        let accent = accent_colors(dark_mode).text;
 
         if let Some(existing) = existing_osd_hwnd() {
             let ptr = unsafe { GetWindowLongPtrW(existing, GWLP_USERDATA) } as *mut OsdState;
@@ -473,6 +472,7 @@ mod windows_impl {
                 state.is_current = is_current;
                 state.mode = mode;
                 state.dark_mode = dark_mode;
+                state.accent = accent;
                 if state.dpi != dpi {
                     state.dpi = dpi;
                     let (font, small_font) = osd_fonts(dpi);
@@ -522,6 +522,7 @@ mod windows_impl {
             is_current,
             mode,
             dark_mode,
+            accent,
             rounded_dwm: false,
             dpi,
             font,

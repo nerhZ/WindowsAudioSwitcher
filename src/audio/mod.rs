@@ -68,6 +68,10 @@ impl AudioEngine {
     pub fn set_default_input(&self, _device_id: &str) -> Result<(), String> {
         Err("Windows Audio Switcher requires Windows".to_string())
     }
+
+    pub fn unmute_device(&self, _device_id: &str) -> Result<bool, String> {
+        Err("Windows Audio Switcher requires Windows".to_string())
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -88,6 +92,7 @@ mod windows_impl {
     use windows::core::{implement, Error as WinError, Result as CoreResult, PCWSTR, PWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
         eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
         IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
@@ -287,6 +292,25 @@ mod windows_impl {
             self.set_default_for_flow(eCapture, device_id)
         }
 
+        /// Unmute an audio endpoint if it is currently muted. Returns `Ok(true)`
+        /// if mute was cleared, or `Ok(false)` if the endpoint was already unmuted.
+        pub fn unmute_device(&self, device_id: &str) -> Result<bool, String> {
+            let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+            let device = unsafe { self.enumerator.GetDevice(PCWSTR(wide.as_ptr())) }
+                .map_err(|err| format!("IMMDeviceEnumerator::GetDevice: {err}"))?;
+            let volume: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
+                .map_err(|err| format!("IMMDevice::Activate(IAudioEndpointVolume): {err}"))?;
+            let muted = unsafe { volume.GetMute() }
+                .map_err(|err| format!("IAudioEndpointVolume::GetMute: {err}"))?;
+            if muted.as_bool() {
+                unsafe { volume.SetMute(false, std::ptr::null()) }
+                    .map_err(|err| format!("IAudioEndpointVolume::SetMute: {err}"))?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
         fn set_default_for_flow(&self, flow: EDataFlow, device_id: &str) -> Result<(), String> {
             policyconfig::set_default_for_all_roles(device_id)
                 .map_err(|err| format!("IPolicyConfig::SetDefaultEndpoint: {err}"))?;
@@ -429,6 +453,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unmute_unknown_device_returns_error() {
+        let _com = ComGuard::new().unwrap();
+        let engine = AudioEngine::new().unwrap();
+        assert!(engine.unmute_device("nonexistent-device-id").is_err());
+    }
+
     /// Idempotent no-op switch: re-asserts the current default across all three
     /// roles. Marked `#[ignore]` so `cargo test` is safe on machines with active
     /// audio; run with `cargo test -- --ignored` to verify `IPolicyConfig`.
@@ -448,5 +479,20 @@ mod tests {
                 .any(|d| d.id == current.id && d.is_default()),
             "device should still hold all three role defaults"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn unmute_default_device_succeeds() {
+        let devices = list_devices().unwrap();
+        let current = devices
+            .iter()
+            .find(|d| d.is_default_multimedia)
+            .expect("a multimedia default exists");
+        let _com = ComGuard::new().unwrap();
+        let engine = AudioEngine::new().unwrap();
+        engine
+            .unmute_device(&current.id)
+            .expect("unmute_device should succeed on an active default endpoint");
     }
 }

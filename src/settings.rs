@@ -76,6 +76,8 @@ pub struct AppSettings {
     pub auto_sync_input_roles: bool,
     /// Show a brief non-focus-stealing toast when cycling devices via hotkey or middle-click.
     pub show_switch_osd: bool,
+    /// When enabled, automatically unmutes the target playback device if it is muted on switch.
+    pub unmute_on_switch: bool,
     /// Delay in milliseconds before committing a cycled device (`0` = switch immediately).
     pub cycle_delay_ms: u32,
     /// Ordered list of starred playback device IDs to cycle through.
@@ -93,6 +95,7 @@ impl Default for AppSettings {
             auto_sync_roles: true,
             auto_sync_input_roles: false,
             show_switch_osd: true,
+            unmute_on_switch: false,
             cycle_delay_ms: DEFAULT_CYCLE_DELAY_MS,
             starred_devices: Vec::new(),
             hidden_devices: Vec::new(),
@@ -189,6 +192,7 @@ bool_setting!(
     auto_sync_input_roles
 );
 bool_setting!(show_switch_osd_enabled, set_show_switch_osd_enabled, show_switch_osd);
+bool_setting!(unmute_on_switch_enabled, set_unmute_on_switch_enabled, unmute_on_switch);
 
 pub fn cycle_delay_ms() -> u32 {
     read(|s| s.cycle_delay_ms.min(MAX_CYCLE_DELAY_MS))
@@ -588,5 +592,16 @@ mod tests {
             build_cycle_order(&active, Some("a"), Some("c"), &no_star),
             vec!["a", "c"]
         );
+    }
+
+    #[test]
+    fn unmute_on_switch_defaults_to_false_and_deserializes() {
+        assert!(!AppSettings::default().unmute_on_switch);
+
+        let missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!missing.unmute_on_switch);
+
+        let enabled: AppSettings = serde_json::from_str(r#"{"unmute_on_switch": true}"#).unwrap();
+        assert!(enabled.unmute_on_switch);
     }
 }

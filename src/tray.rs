@@ -89,6 +89,7 @@ mod windows_impl {
     const CMD_OPEN_SOUND_SETTINGS: u32 = 11;
     const CMD_OPEN_VOLUME_MIXER: u32 = 12;
     const CMD_SET_CYCLE_DELAY: u32 = 13;
+    const CMD_UNMUTE_ON_SWITCH: u32 = 14;
 
     const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(2);
 
@@ -346,6 +347,13 @@ mod windows_impl {
             if let Err(err) = engine.set_default(target_id) {
                 log_line(&format!("audio: switch to '{target_name}' failed: {err}"));
                 return false;
+            }
+            if settings::unmute_on_switch_enabled() {
+                match engine.unmute_device(target_id) {
+                    Ok(true) => log_line(&format!("audio: unmuted '{target_name}'")),
+                    Ok(false) => {}
+                    Err(err) => log_line(&format!("audio: unmute '{target_name}' failed: {err}")),
+                }
             }
             if let Some(cur) = current_id {
                 self.record_active_default(cur);
@@ -653,6 +661,12 @@ mod windows_impl {
                         "Show switch indicator",
                         snap.show_switch_osd,
                     );
+                    append_checked(
+                        settings_menu,
+                        CMD_UNMUTE_ON_SWITCH,
+                        "Unmute output on switch",
+                        snap.unmute_on_switch,
+                    );
 
                     append_sep(settings_menu);
 
@@ -782,6 +796,13 @@ mod windows_impl {
                         "switch indicator",
                         settings::show_switch_osd_enabled,
                         settings::set_show_switch_osd_enabled,
+                    );
+                }
+                CMD_UNMUTE_ON_SWITCH => {
+                    toggle_setting(
+                        "unmute output on switch",
+                        settings::unmute_on_switch_enabled,
+                        settings::set_unmute_on_switch_enabled,
                     );
                 }
                 CMD_OPEN_SOUND_SETTINGS => open_uri(w!("ms-settings:sound")),

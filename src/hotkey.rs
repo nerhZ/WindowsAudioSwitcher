@@ -18,8 +18,8 @@ pub enum CaptureResult {
 pub use windows_impl::{capture_hotkey, edit_cycle_delay, edit_cycle_devices};
 #[cfg(target_os = "windows")]
 pub(crate) use windows_impl::{
-    client_rect, cursor_monitor_dpi, dispatch_state, draw_text, dwm_set, fill_solid, frame_solid,
-    is_dark_mode, scale_px, OwnedFont,
+    accent_colors, client_rect, cursor_monitor_dpi, dispatch_state, draw_text, dwm_set,
+    fill_solid, frame_solid, is_dark_mode, scale_px, OwnedFont,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -33,6 +33,126 @@ pub fn edit_cycle_devices(_devices: Vec<(String, String)>) {}
 #[cfg(not(target_os = "windows"))]
 pub fn edit_cycle_delay(_current_ms: u32) -> Option<u32> {
     None
+}
+
+#[cfg(any(target_os = "windows", test))]
+const DEFAULT_ACCENT_ABGR: u32 = 0xFF_D4_78_00;
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedAccent {
+    fill: u32,
+    hover: u32,
+    on_fill: u32,
+    text: u32,
+    selection_bg: u32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn pack_colorref(r: f32, g: f32, b: f32) -> u32 {
+    let clamp = |c: f32| c.round().clamp(0.0, 255.0) as u32;
+    (clamp(b) << 16) | (clamp(g) << 8) | clamp(r)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn srgb_to_linear(channel_255: f32) -> f32 {
+    let c = (channel_255 / 255.0).clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn relative_luminance(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn contrast_ratio(l1: f32, l2: f32) -> f32 {
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn ensure_text_contrast(
+    r: f32,
+    g: f32,
+    b: f32,
+    bg_lum: f32,
+    lighten: bool,
+    min_contrast: f32,
+) -> (f32, f32, f32) {
+    if contrast_ratio(relative_luminance(r, g, b), bg_lum) >= min_contrast {
+        return (r, g, b);
+    }
+    let target = if lighten { 255.0 } else { 0.0 };
+    let blend = |t: f32| {
+        (
+            r + (target - r) * t,
+            g + (target - g) * t,
+            b + (target - b) * t,
+        )
+    };
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    for _ in 0..12 {
+        let mid = 0.5 * (lo + hi);
+        let (mr, mg, mb) = blend(mid);
+        if contrast_ratio(relative_luminance(mr, mg, mb), bg_lum) >= min_contrast {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    blend(hi)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn derive_accent_colors(abgr: u32, dark_mode: bool) -> ResolvedAccent {
+    let r = (abgr & 0xFF) as f32;
+    let g = ((abgr >> 8) & 0xFF) as f32;
+    let b = ((abgr >> 16) & 0xFF) as f32;
+
+    let ((ar, ag, ab), (hr, hg, hb)) = if dark_mode {
+        let lift = |c: f32, amt: f32| c + (255.0 - c) * amt;
+        (
+            (lift(r, 0.30), lift(g, 0.30), lift(b, 0.30)),
+            (lift(r, 0.22), lift(g, 0.22), lift(b, 0.22)),
+        )
+    } else {
+        ((r, g, b), (r * 0.90, g * 0.90, b * 0.90))
+    };
+
+    let on_fill = if relative_luminance(ar, ag, ab) > 0.22 {
+        0x0000_0000
+    } else {
+        0x00FF_FFFF
+    };
+
+    let bg_lum = if dark_mode {
+        relative_luminance(32.0, 32.0, 32.0)
+    } else {
+        relative_luminance(249.0, 249.0, 249.0)
+    };
+    let (tr, tg, tb) = ensure_text_contrast(ar, ag, ab, bg_lum, dark_mode, 4.2);
+
+    let (input_bg, sel_weight) = if dark_mode {
+        ((43.0, 43.0, 43.0), 0.30)
+    } else {
+        ((255.0, 255.0, 255.0), 0.28)
+    };
+    let mix = |base: f32, top: f32| base + (top - base) * sel_weight;
+    let selection_bg = pack_colorref(mix(input_bg.0, tr), mix(input_bg.1, tg), mix(input_bg.2, tb));
+
+    ResolvedAccent {
+        fill: pack_colorref(ar, ag, ab),
+        hover: pack_colorref(hr, hg, hb),
+        on_fill,
+        text: pack_colorref(tr, tg, tb),
+        selection_bg,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -58,6 +178,7 @@ mod windows_impl {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        REG_DWORD, REG_VALUE_TYPE,
     };
     use windows::Win32::UI::HiDpi::{
         AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -77,7 +198,7 @@ mod windows_impl {
         WS_SYSMENU,
     };
 
-    use super::CaptureResult;
+    use super::{derive_accent_colors, CaptureResult, DEFAULT_ACCENT_ABGR};
     use crate::log::log_line;
     use crate::settings::{
         self, modifier_names, HotkeyConfig, MOD_ALT_BIT, MOD_CTRL_BIT, MOD_SHIFT_BIT, MOD_WIN_BIT,
@@ -151,10 +272,7 @@ mod windows_impl {
         cycle_divider: COLORREF,
         delay_divider: COLORREF,
         input_bg: COLORREF,
-        sel_bg: COLORREF,
         err: COLORREF,
-        accent: COLORREF,
-        save_hover: COLORREF,
     }
 
     impl DialogPalette {
@@ -169,10 +287,7 @@ mod windows_impl {
             cycle_divider: COLORREF(0x0033_3333),
             delay_divider: COLORREF(0x003D_3D3D),
             input_bg: COLORREF(0x002B_2B2B),
-            sel_bg: COLORREF(0x006A_4920),
             err: COLORREF(0x0078_78FF),
-            accent: COLORREF(0x00D4_7800),
-            save_hover: COLORREF(0x00E6_8610),
         };
 
         const LIGHT: Self = Self {
@@ -186,10 +301,7 @@ mod windows_impl {
             cycle_divider: COLORREF(0x00E0_E0E0),
             delay_divider: COLORREF(0x00D0_D0D0),
             input_bg: COLORREF(0x00FF_FFFF),
-            sel_bg: COLORREF(0x00F5_D9B8),
             err: COLORREF(0x002B_2BC4),
-            accent: COLORREF(0x00D4_7800),
-            save_hover: COLORREF(0x00E6_8610),
         };
 
         fn get(dark: bool) -> &'static Self {
@@ -201,28 +313,29 @@ mod windows_impl {
         }
     }
 
-    pub(crate) fn is_dark_mode() -> bool {
+    fn read_reg_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
         let mut hkey = HKEY::default();
         let opened = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
-                w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                subkey,
                 Some(0),
                 KEY_QUERY_VALUE,
                 &mut hkey,
             )
         };
         if opened.is_err() {
-            return false;
+            return None;
         }
-        let mut value = 1u32;
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut value = 0u32;
         let mut size = std::mem::size_of::<u32>() as u32;
         let ok = unsafe {
             RegQueryValueExW(
                 hkey,
-                w!("AppsUseLightTheme"),
+                value_name,
                 None,
-                None,
+                Some(&mut reg_type),
                 Some(&mut value as *mut u32 as *mut u8),
                 Some(&mut size),
             )
@@ -230,7 +343,46 @@ mod windows_impl {
         unsafe {
             let _ = RegCloseKey(hkey);
         }
-        ok.is_ok() && value == 0
+        (ok.is_ok() && reg_type == REG_DWORD && size == std::mem::size_of::<u32>() as u32)
+            .then_some(value)
+    }
+
+    pub(crate) fn is_dark_mode() -> bool {
+        read_reg_dword(
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+        )
+        .is_some_and(|v| v == 0)
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct AccentColors {
+        pub(crate) fill: COLORREF,
+        pub(crate) hover: COLORREF,
+        pub(crate) on_fill: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) selection_bg: COLORREF,
+    }
+
+    /// Returns Windows' DWM accent colors (lifted in dark mode for contrast,
+    /// falling back to `#0078D4`), plus contrast-safe text and selection shades.
+    pub(crate) fn accent_colors(dark_mode: bool) -> AccentColors {
+        let abgr = read_reg_dword(w!(r"Software\Microsoft\Windows\DWM"), w!("AccentColor"))
+            .or_else(|| {
+                read_reg_dword(
+                    w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"),
+                    w!("AccentColorMenu"),
+                )
+            })
+            .unwrap_or(DEFAULT_ACCENT_ABGR);
+        let c = derive_accent_colors(abgr, dark_mode);
+        AccentColors {
+            fill: COLORREF(c.fill),
+            hover: COLORREF(c.hover),
+            on_fill: COLORREF(c.on_fill),
+            text: COLORREF(c.text),
+            selection_bg: COLORREF(c.selection_bg),
+        }
     }
 
     pub(crate) fn cursor_monitor_dpi() -> u32 {
@@ -408,7 +560,7 @@ mod windows_impl {
         proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
         client_w_dip: i32,
         client_h_dip: i32,
-        init: impl FnOnce(u32, bool) -> S,
+        init: impl FnOnce(u32, bool, AccentColors) -> S,
         done_flag: impl Fn(&S) -> &AtomicBool,
     ) -> Option<S> {
         let hmodule = unsafe { GetModuleHandleW(None) }.ok()?;
@@ -433,7 +585,8 @@ mod windows_impl {
         let (x, y) = centered_origin(win_w, win_h);
 
         let dark_mode = is_dark_mode();
-        let state_raw = Box::into_raw(Box::new(init(dpi, dark_mode)));
+        let accent = accent_colors(dark_mode);
+        let state_raw = Box::into_raw(Box::new(init(dpi, dark_mode, accent)));
 
         let Ok(hwnd) = (unsafe {
             CreateWindowExW(
@@ -540,7 +693,9 @@ mod windows_impl {
     struct DialogState {
         current_label: String,
         preview: String,
+        modifiers_active: bool,
         dark_mode: bool,
+        accent: AccentColors,
         dpi: u32,
         title_font: OwnedFont,
         body_font: OwnedFont,
@@ -573,11 +728,13 @@ mod windows_impl {
                         return close_modal(hwnd, &state.done);
                     }
                     if is_modifier_vk(vk) {
+                        state.modifiers_active = mods != 0;
                         state.preview = modifier_preview(mods);
                         let _ = InvalidateRect(Some(hwnd), None, true);
                         return LRESULT(0);
                     }
                     if mods == 0 && !allowed_without_modifier(vk) {
+                        state.modifiers_active = false;
                         state.preview = "Include Ctrl, Alt, Shift, Win (or use F1-F24)".to_string();
                         let _ = InvalidateRect(Some(hwnd), None, true);
                         return LRESULT(0);
@@ -586,7 +743,9 @@ mod windows_impl {
                     close_modal(hwnd, &state.done)
                 }
                 WM_KEYUP | WM_SYSKEYUP => {
-                    state.preview = modifier_preview(current_modifiers());
+                    let mods = current_modifiers();
+                    state.modifiers_active = mods != 0;
+                    state.preview = modifier_preview(mods);
                     let _ = InvalidateRect(Some(hwnd), None, true);
                     LRESULT(0)
                 }
@@ -604,7 +763,11 @@ mod windows_impl {
                     draw_text(
                         hdc,
                         state.title_font.raw(),
-                        pal.fg,
+                        if state.modifiers_active {
+                            state.accent.text
+                        } else {
+                            pal.fg
+                        },
                         RECT {
                             left: pad_x,
                             top: scale_px(28, state.dpi),
@@ -658,12 +821,14 @@ mod windows_impl {
             dlg_proc,
             HOTKEY_CLIENT_W,
             HOTKEY_CLIENT_H,
-            |dpi, dark_mode| DialogState {
+            |dpi, dark_mode, accent| DialogState {
                 current_label: current
                     .map(|c| c.display_label())
                     .unwrap_or_else(|| "None".to_string()),
                 preview: "Press a key combination...".to_string(),
+                modifiers_active: false,
                 dark_mode,
+                accent,
                 dpi,
                 title_font: OwnedFont::new(-20, dpi, FW_SEMIBOLD.0),
                 body_font: OwnedFont::new(-14, dpi, FW_NORMAL.0),
@@ -683,6 +848,7 @@ mod windows_impl {
         hover_clear: bool,
         hover_done: bool,
         dark_mode: bool,
+        accent: AccentColors,
         dpi: u32,
         body_font: OwnedFont,
         check_font: OwnedFont,
@@ -845,11 +1011,11 @@ mod windows_impl {
                                 bottom: cb_top + cb_size,
                             };
                             if *checked {
-                                fill_solid(hdc, cb_rc, pal.accent);
+                                fill_solid(hdc, cb_rc, state.accent.fill);
                                 draw_text(
                                     hdc,
                                     state.check_font.raw(),
-                                    COLORREF(0x00FF_FFFF),
+                                    state.accent.on_fill,
                                     cb_rc,
                                     "\u{2713}",
                                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -947,12 +1113,13 @@ mod windows_impl {
             cycle_dlg_proc,
             CYCLE_CLIENT_W,
             client_h,
-            |dpi, dark_mode| CycleDialogState {
+            |dpi, dark_mode, accent| CycleDialogState {
                 items,
                 hover_row: None,
                 hover_clear: false,
                 hover_done: false,
                 dark_mode,
+                accent,
                 dpi,
                 body_font: OwnedFont::new(-14, dpi, FW_NORMAL.0),
                 check_font: OwnedFont::new(-13, dpi, FW_SEMIBOLD.0),
@@ -972,6 +1139,7 @@ mod windows_impl {
         hover_cancel: bool,
         hover_save: bool,
         dark_mode: bool,
+        accent: AccentColors,
         dpi: u32,
         value_font: OwnedFont,
         body_font: OwnedFont,
@@ -1158,7 +1326,7 @@ mod windows_impl {
                         if state.error.is_some() {
                             pal.err
                         } else {
-                            pal.accent
+                            state.accent.text
                         },
                     );
 
@@ -1184,7 +1352,7 @@ mod windows_impl {
                                     .min(text_right),
                                 bottom: box_rc.bottom - scale_px(5, state.dpi),
                             },
-                            pal.sel_bg,
+                            state.accent.selection_bg,
                         );
                     }
 
@@ -1270,12 +1438,12 @@ mod windows_impl {
                         save_rc,
                         "Save",
                         Some(if state.hover_save {
-                            pal.save_hover
+                            state.accent.hover
                         } else {
-                            pal.accent
+                            state.accent.fill
                         }),
                         None,
-                        COLORREF(0x00FF_FFFF),
+                        state.accent.on_fill,
                     );
 
                     SelectObject(hdc, old_font);
@@ -1306,7 +1474,7 @@ mod windows_impl {
             delay_dlg_proc,
             DELAY_CLIENT_W,
             DELAY_CLIENT_H,
-            |dpi, dark_mode| DelayDialogState {
+            |dpi, dark_mode, accent| DelayDialogState {
                 input: settings::format_delay_secs(current_ms),
                 selected_all: true,
                 caret_visible: true,
@@ -1314,6 +1482,7 @@ mod windows_impl {
                 hover_cancel: false,
                 hover_save: false,
                 dark_mode,
+                accent,
                 dpi,
                 value_font: OwnedFont::new(-18, dpi, FW_SEMIBOLD.0),
                 body_font: OwnedFont::new(-14, dpi, FW_NORMAL.0),
@@ -1324,5 +1493,95 @@ mod windows_impl {
             |s| &s.done,
         )
         .and_then(|s| s.result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn colorref_rgb(color: u32) -> (f32, f32, f32) {
+        (
+            (color & 0xFF) as f32,
+            ((color >> 8) & 0xFF) as f32,
+            ((color >> 16) & 0xFF) as f32,
+        )
+    }
+
+    fn colorref_lum(color: u32) -> f32 {
+        let (r, g, b) = colorref_rgb(color);
+        relative_luminance(r, g, b)
+    }
+
+    #[test]
+    fn default_accent_derivation_handles_light_and_dark_modes() {
+        let light = derive_accent_colors(DEFAULT_ACCENT_ABGR, false);
+        assert_eq!(light.fill, 0x00D4_7800);
+        assert_eq!(light.on_fill, 0x00FF_FFFF);
+        assert_eq!(light.text, light.fill);
+        assert!(colorref_lum(light.hover) < colorref_lum(light.fill));
+
+        let dark = derive_accent_colors(DEFAULT_ACCENT_ABGR, true);
+        assert!(colorref_lum(dark.fill) > colorref_lum(light.fill));
+        assert!(colorref_lum(dark.hover) < colorref_lum(dark.fill));
+        assert_eq!(dark.on_fill, 0x0000_0000);
+    }
+
+    #[test]
+    fn bright_gold_accent_uses_black_on_fill_and_darkens_light_mode_text() {
+        // #FFB900 in DWM ABGR (0xAABBGGRR)
+        let gold_abgr = 0xFF00_B9FF;
+        let light = derive_accent_colors(gold_abgr, false);
+        assert_eq!(light.on_fill, 0x0000_0000);
+
+        let light_bg_lum = relative_luminance(249.0, 249.0, 249.0);
+        assert!(contrast_ratio(colorref_lum(light.text), light_bg_lum) >= 4.0);
+        assert_ne!(light.text, light.fill);
+    }
+
+    #[test]
+    fn very_dark_accent_uses_white_on_fill_and_lifts_dark_mode_text() {
+        let dark_gray_abgr = 0xFF10_1010;
+        let dark = derive_accent_colors(dark_gray_abgr, true);
+        assert_eq!(dark.on_fill, 0x00FF_FFFF);
+
+        let dark_bg_lum = relative_luminance(32.0, 32.0, 32.0);
+        assert!(contrast_ratio(colorref_lum(dark.text), dark_bg_lum) >= 4.0);
+    }
+
+    #[test]
+    fn selection_bg_follows_accent_hue_and_preserves_text_contrast() {
+        // #E81123 in DWM ABGR (0xAABBGGRR)
+        let red_abgr = 0xFF23_11E8;
+
+        let light = derive_accent_colors(red_abgr, false);
+        let (lr, _, lb) = colorref_rgb(light.selection_bg);
+        assert!(lr > lb);
+        let light_fg_lum = relative_luminance(26.0, 26.0, 26.0);
+        assert!(contrast_ratio(colorref_lum(light.selection_bg), light_fg_lum) >= 4.5);
+
+        let dark = derive_accent_colors(red_abgr, true);
+        let (dr, _, db) = colorref_rgb(dark.selection_bg);
+        assert!(dr > db);
+        let dark_fg_lum = relative_luminance(255.0, 255.0, 255.0);
+        assert!(contrast_ratio(colorref_lum(dark.selection_bg), dark_fg_lum) >= 4.5);
+    }
+
+    #[test]
+    fn extreme_black_and_white_accents_preserve_contrast_and_colorref_packing() {
+        let light_bg_lum = relative_luminance(249.0, 249.0, 249.0);
+        let dark_bg_lum = relative_luminance(32.0, 32.0, 32.0);
+
+        for abgr in [0x0000_0000u32, 0xFF00_0000, 0xFFFF_FFFF] {
+            for (dark_mode, bg_lum) in [(false, light_bg_lum), (true, dark_bg_lum)] {
+                let c = derive_accent_colors(abgr, dark_mode);
+                for field in [c.fill, c.hover, c.on_fill, c.text, c.selection_bg] {
+                    assert_eq!(field & 0xFF00_0000, 0);
+                }
+                assert!(contrast_ratio(colorref_lum(c.text), bg_lum) >= 4.0);
+                assert!(contrast_ratio(colorref_lum(c.on_fill), colorref_lum(c.fill)) >= 4.0);
+                assert!(contrast_ratio(colorref_lum(c.on_fill), colorref_lum(c.hover)) >= 4.0);
+            }
+        }
     }
 }
