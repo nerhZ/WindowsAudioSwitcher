@@ -77,6 +77,20 @@ impl HotkeyConfig {
         !self.extra_vks.is_empty()
     }
 
+    /// True when the binding is eligible for hotkey blocking (1+ modifier and 1 key).
+    pub fn supports_blocking(&self) -> bool {
+        self.modifiers != 0 && self.extra_vks.is_empty()
+    }
+
+    /// True when `held_vks` has the exact modifiers and all keys required by this binding.
+    pub fn matches_held_keys(&self, held_vks: &[u32]) -> bool {
+        let held_mods: u32 = held_vks
+            .iter()
+            .filter_map(|&vk| modifier_bit_for_vk(vk))
+            .fold(0, |acc, bit| acc | bit);
+        held_mods == self.modifiers && self.vks().all(|req| held_vks.contains(&req))
+    }
+
     /// Human-readable label such as `"Ctrl+Alt+A"`, `"Alt+`+1"`, or `"F9"`.
     pub fn display_label(&self) -> String {
         let mut parts: Vec<String> = modifier_names(self.modifiers)
@@ -122,6 +136,8 @@ pub struct AppSettings {
     pub hidden_devices: Vec<HiddenDevice>,
     /// Optional global hotkey that cycles starred devices (or toggles last 2).
     pub cycle_hotkey: Option<HotkeyConfig>,
+    /// Block modifier + single-key hotkeys from reaching other apps/games.
+    pub block_hotkey: bool,
 }
 
 impl Default for AppSettings {
@@ -136,6 +152,7 @@ impl Default for AppSettings {
             starred_devices: Vec::new(),
             hidden_devices: Vec::new(),
             cycle_hotkey: None,
+            block_hotkey: false,
         }
     }
 }
@@ -278,6 +295,14 @@ pub fn cycle_hotkey() -> Option<HotkeyConfig> {
 
 pub fn set_cycle_hotkey(hotkey: Option<HotkeyConfig>) {
     update(|s| s.cycle_hotkey = hotkey);
+}
+
+pub fn block_hotkey_enabled() -> bool {
+    read(|s| s.block_hotkey)
+}
+
+pub fn set_block_hotkey_enabled(enabled: bool) {
+    update(|s| s.block_hotkey = enabled);
 }
 
 pub fn toggle_starred(device_id: &str) -> bool {
@@ -655,5 +680,37 @@ mod tests {
 
         let enabled: AppSettings = serde_json::from_str(r#"{"unmute_on_switch": true}"#).unwrap();
         assert!(enabled.unmute_on_switch);
+    }
+
+    #[test]
+    fn hotkey_blocking_eligibility_matching_and_default() {
+        let alt_backtick = HotkeyConfig {
+            modifiers: MOD_ALT_BIT,
+            vk: 0xDF,
+            extra_vks: Vec::new(),
+        };
+        assert!(alt_backtick.supports_blocking());
+        assert!(alt_backtick.matches_held_keys(&[0xA4, 0xDF]));
+        assert!(!alt_backtick.matches_held_keys(&[0xA2, 0xA4, 0xDF]));
+
+        let f9 = HotkeyConfig {
+            modifiers: 0,
+            vk: 0x78,
+            extra_vks: Vec::new(),
+        };
+        assert!(!f9.supports_blocking());
+
+        let chord = HotkeyConfig {
+            modifiers: MOD_ALT_BIT,
+            vk: 0xDF,
+            extra_vks: vec![0x31],
+        };
+        assert!(!chord.supports_blocking());
+        assert!(chord.matches_held_keys(&[0xA4, 0xDF, 0x31]));
+        assert!(!chord.matches_held_keys(&[0xA4, 0xDF]));
+
+        assert!(!AppSettings::default().block_hotkey);
+        let missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!missing.block_hotkey);
     }
 }

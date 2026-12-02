@@ -84,19 +84,11 @@ mod windows_impl {
         hwnd_raw: usize,
         config: HotkeyConfig,
         held_vks: Vec<u32>,
+        swallowed_vks: Vec<u32>,
         triggered: bool,
     }
 
     static CHORD_HOOK: Mutex<Option<ChordHookState>> = Mutex::new(None);
-
-    fn chord_matches(config: &HotkeyConfig, held_vks: &[u32]) -> bool {
-        let held_mods: u32 = held_vks
-            .iter()
-            .filter_map(|&vk| settings::modifier_bit_for_vk(vk))
-            .fold(0, |acc, bit| acc | bit);
-        (held_mods & config.modifiers) == config.modifiers
-            && config.vks().all(|req| held_vks.contains(&req))
-    }
 
     unsafe extern "system" fn ll_keyboard_proc(
         n_code: i32,
@@ -123,8 +115,12 @@ mod windows_impl {
                 let vk = kb.vkCode;
                 if is_up {
                     state.held_vks.retain(|&k| k != vk);
-                    if !chord_matches(&state.config, &state.held_vks) {
+                    if !state.config.matches_held_keys(&state.held_vks) {
                         state.triggered = false;
+                    }
+                    if let Some(pos) = state.swallowed_vks.iter().position(|&k| k == vk) {
+                        state.swallowed_vks.remove(pos);
+                        swallow = true;
                     }
                 } else {
                     // Drop any stale keys missed across Alt+Tab / lock screen.
@@ -134,10 +130,16 @@ mod windows_impl {
                     if !state.held_vks.contains(&vk) {
                         state.held_vks.push(vk);
                     }
-                    if chord_matches(&state.config, &state.held_vks) {
+                    // Never swallow modifier keys so Alt+Tab / Ctrl / Shift combos always work.
+                    if settings::modifier_bit_for_vk(vk).is_none()
+                        && state.config.matches_held_keys(&state.held_vks)
+                    {
                         if !state.triggered {
                             state.triggered = true;
                             post_msg(state.hwnd_raw, WM_CYCLE_CHORD, 0);
+                        }
+                        if !state.swallowed_vks.contains(&vk) {
+                            state.swallowed_vks.push(vk);
                         }
                         swallow = true;
                     }
@@ -395,7 +397,7 @@ mod windows_impl {
             let Some(hk) = config else {
                 return;
             };
-            if hk.is_chord() {
+            if hk.is_chord() || (hk.supports_blocking() && settings::block_hotkey_enabled()) {
                 match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
                 {
                     Ok(hhook) => {
@@ -405,10 +407,18 @@ mod windows_impl {
                                 hwnd_raw: self.hwnd.0 as usize,
                                 config: hk.clone(),
                                 held_vks: Vec::new(),
+                                swallowed_vks: Vec::new(),
                                 triggered: false,
                             });
                         }
-                        log_line(&format!("hotkey: registered chord {}", hk.display_label()));
+                        if hk.is_chord() {
+                            log_line(&format!("hotkey: registered chord {}", hk.display_label()));
+                        } else {
+                            log_line(&format!(
+                                "hotkey: registered {} (blocking)",
+                                hk.display_label()
+                            ));
+                        }
                     }
                     Err(err) => {
                         log_line(&format!(

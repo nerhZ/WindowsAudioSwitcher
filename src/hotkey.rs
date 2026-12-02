@@ -208,8 +208,8 @@ mod windows_impl {
     const CYCLE_CLASS: PCWSTR = w!("WindowsAudioSwitcherCycleWnd");
     const DELAY_CLASS: PCWSTR = w!("WindowsAudioSwitcherDelayWnd");
 
-    const HOTKEY_CLIENT_W: i32 = 360;
-    const HOTKEY_CLIENT_H: i32 = 140;
+    const HOTKEY_CLIENT_W: i32 = 390;
+    const HOTKEY_CLIENT_H: i32 = 220;
 
     const CYCLE_CLIENT_W: i32 = 380;
     const CYCLE_PAD: i32 = 12;
@@ -710,13 +710,27 @@ mod windows_impl {
         held_vks: Vec<u32>,
         chord_mods: u32,
         chord_vks: Vec<u32>,
+        block_hotkey: bool,
+        hover_block: bool,
         dark_mode: bool,
         accent: AccentColors,
         dpi: u32,
         title_font: OwnedFont,
         body_font: OwnedFont,
+        check_font: OwnedFont,
+        small_font: OwnedFont,
         result: CaptureResult,
         done: AtomicBool,
+    }
+
+    fn hotkey_checkbox_rect(client_w: i32, dpi: u32) -> RECT {
+        let pad_x = scale_px(16, dpi);
+        RECT {
+            left: pad_x,
+            top: scale_px(138, dpi),
+            right: client_w - pad_x,
+            bottom: scale_px(168, dpi),
+        }
     }
 
     unsafe extern "system" fn dlg_proc(
@@ -730,7 +744,37 @@ mod windows_impl {
                 WM_DPICHANGED => handle_dpi_change(hwnd, wparam, lparam, &mut state.dpi, |dpi| {
                     state.title_font = OwnedFont::new(-20, dpi, FW_SEMIBOLD.0);
                     state.body_font = OwnedFont::new(-14, dpi, FW_NORMAL.0);
+                    state.check_font = OwnedFont::new(-13, dpi, FW_SEMIBOLD.0);
+                    state.small_font = OwnedFont::new(-12, dpi, FW_NORMAL.0);
                 }),
+                WM_MOUSEMOVE => {
+                    let rc = client_rect(hwnd);
+                    let (x, y) = lparam_xy(lparam);
+                    let hovered = pt_in_rect(hotkey_checkbox_rect(rc.right, state.dpi), x, y);
+                    if hovered != state.hover_block {
+                        state.hover_block = hovered;
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let rc = client_rect(hwnd);
+                    let (x, y) = lparam_xy(lparam);
+                    if pt_in_rect(hotkey_checkbox_rect(rc.right, state.dpi), x, y) {
+                        state.block_hotkey = !state.block_hotkey;
+                        settings::set_block_hotkey_enabled(state.block_hotkey);
+                        log_line(&format!(
+                            "hotkey blocking: {}",
+                            if state.block_hotkey {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            }
+                        ));
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                    LRESULT(0)
+                }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     // Ignore auto-repeat while a key is held down.
                     if (lparam.0 & (1 << 30)) != 0 {
@@ -821,9 +865,9 @@ mod windows_impl {
                         },
                         RECT {
                             left: pad_x,
-                            top: scale_px(28, state.dpi),
+                            top: scale_px(24, state.dpi),
                             right: rc.right - pad_x,
-                            bottom: scale_px(78, state.dpi),
+                            bottom: scale_px(72, state.dpi),
                         },
                         &state.preview,
                         DT_CENTER | DT_WORDBREAK,
@@ -838,12 +882,81 @@ mod windows_impl {
                         pal.muted,
                         RECT {
                             left: pad_x,
-                            top: scale_px(84, state.dpi),
+                            top: scale_px(76, state.dpi),
                             right: rc.right - pad_x,
-                            bottom: rc.bottom - scale_px(12, state.dpi),
+                            bottom: scale_px(118, state.dpi),
                         },
                         &hint,
                         DT_CENTER | DT_WORDBREAK,
+                    );
+
+                    // Divider above the blocking option.
+                    let divider_y = scale_px(128, state.dpi);
+                    fill_solid(
+                        hdc,
+                        RECT {
+                            left: pad_x,
+                            top: divider_y,
+                            right: rc.right - pad_x,
+                            bottom: divider_y + 1,
+                        },
+                        pal.cycle_divider,
+                    );
+
+                    // Checkbox row.
+                    let cb_row = hotkey_checkbox_rect(rc.right, state.dpi);
+                    if state.hover_block {
+                        fill_solid(hdc, cb_row, pal.hover_bg);
+                    }
+                    let cb_size = scale_px(16, state.dpi);
+                    let cb_left = cb_row.left + scale_px(6, state.dpi);
+                    let cb_top = cb_row.top + ((cb_row.bottom - cb_row.top) - cb_size) / 2;
+                    let cb_rc = RECT {
+                        left: cb_left,
+                        top: cb_top,
+                        right: cb_left + cb_size,
+                        bottom: cb_top + cb_size,
+                    };
+                    if state.block_hotkey {
+                        fill_solid(hdc, cb_rc, state.accent.fill);
+                        draw_text(
+                            hdc,
+                            state.check_font.raw(),
+                            state.accent.on_fill,
+                            cb_rc,
+                            "\u{2713}",
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    } else {
+                        frame_solid(hdc, cb_rc, pal.checkbox_border);
+                    }
+                    draw_text(
+                        hdc,
+                        state.body_font.raw(),
+                        pal.fg,
+                        RECT {
+                            left: cb_row.left + scale_px(30, state.dpi),
+                            top: cb_row.top,
+                            right: cb_row.right - scale_px(6, state.dpi),
+                            bottom: cb_row.bottom,
+                        },
+                        "Block hotkey in other apps & games",
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+
+                    // Concise scope/limitation note.
+                    draw_text(
+                        hdc,
+                        state.small_font.raw(),
+                        pal.muted,
+                        RECT {
+                            left: pad_x + scale_px(30, state.dpi),
+                            top: scale_px(170, state.dpi),
+                            right: rc.right - pad_x,
+                            bottom: rc.bottom - scale_px(8, state.dpi),
+                        },
+                        "Applies to modifier + 1 key (e.g. Alt+`). Multi-key chords & admin games cannot be fully blocked.",
+                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
                     );
 
                     SelectObject(hdc, old_font);
@@ -882,11 +995,15 @@ mod windows_impl {
                 held_vks: Vec::new(),
                 chord_mods: 0,
                 chord_vks: Vec::new(),
+                block_hotkey: settings::block_hotkey_enabled(),
+                hover_block: false,
                 dark_mode,
                 accent,
                 dpi,
                 title_font: OwnedFont::new(-20, dpi, FW_SEMIBOLD.0),
                 body_font: OwnedFont::new(-14, dpi, FW_NORMAL.0),
+                check_font: OwnedFont::new(-13, dpi, FW_SEMIBOLD.0),
+                small_font: OwnedFont::new(-12, dpi, FW_NORMAL.0),
                 result: CaptureResult::Cancelled,
                 done: AtomicBool::new(false),
             },
