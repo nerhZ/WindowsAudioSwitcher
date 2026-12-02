@@ -20,6 +20,27 @@ pub const MOD_WIN_BIT: u32 = 0x0008;
 pub const MAX_CYCLE_DELAY_MS: u32 = 10_000;
 const DEFAULT_CYCLE_DELAY_MS: u32 = 2_500;
 
+const MODIFIER_VKS: [(u32, u32); 11] = [
+    (0x11, MOD_CTRL_BIT),  // VK_CONTROL
+    (0xA2, MOD_CTRL_BIT),  // VK_LCONTROL
+    (0xA3, MOD_CTRL_BIT),  // VK_RCONTROL
+    (0x12, MOD_ALT_BIT),   // VK_MENU
+    (0xA4, MOD_ALT_BIT),   // VK_LMENU
+    (0xA5, MOD_ALT_BIT),   // VK_RMENU
+    (0x10, MOD_SHIFT_BIT), // VK_SHIFT
+    (0xA0, MOD_SHIFT_BIT), // VK_LSHIFT
+    (0xA1, MOD_SHIFT_BIT), // VK_RSHIFT
+    (0x5B, MOD_WIN_BIT),   // VK_LWIN
+    (0x5C, MOD_WIN_BIT),   // VK_RWIN
+];
+
+/// Return the `MOD_*_BIT` flag if `vk` is a modifier key.
+pub fn modifier_bit_for_vk(vk: u32) -> Option<u32> {
+    MODIFIER_VKS
+        .iter()
+        .find_map(|&(mod_vk, bit)| (mod_vk == vk).then_some(bit))
+}
+
 /// Return human-readable modifier names for a Win32 modifier bitmask.
 pub fn modifier_names(mods: u32) -> Vec<&'static str> {
     [
@@ -34,22 +55,37 @@ pub fn modifier_names(mods: u32) -> Vec<&'static str> {
 }
 
 /// Customizable global hotkey for cycling starred (or recent) audio devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyConfig {
     /// Bitmask of `MOD_ALT_BIT` / `MOD_CTRL_BIT` / `MOD_SHIFT_BIT` / `MOD_WIN_BIT`.
     pub modifiers: u32,
-    /// Windows virtual-key code (`VK_*`).
+    /// Primary Windows virtual-key code (`VK_*`).
     pub vk: u32,
+    /// Additional non-modifier virtual-key codes for multi-key chords.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_vks: Vec<u32>,
 }
 
 impl HotkeyConfig {
-    /// Human-readable label such as `"Ctrl+Alt+A"` or `"F9"`.
+    /// Iterate over all non-modifier virtual-key codes in the combination.
+    pub fn vks(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(self.vk).chain(self.extra_vks.iter().copied())
+    }
+
+    /// True when the binding requires 2+ non-modifier keys (handled via LL hook).
+    pub fn is_chord(&self) -> bool {
+        !self.extra_vks.is_empty()
+    }
+
+    /// Human-readable label such as `"Ctrl+Alt+A"`, `"Alt+`+1"`, or `"F9"`.
     pub fn display_label(&self) -> String {
         let mut parts: Vec<String> = modifier_names(self.modifiers)
             .into_iter()
             .map(str::to_string)
             .collect();
-        parts.push(vk_display_name(self.vk));
+        for vk in self.vks() {
+            parts.push(vk_display_name(vk));
+        }
         parts.join("+")
     }
 }
@@ -237,7 +273,7 @@ pub fn parse_delay_ms(input: &str) -> Option<u32> {
 }
 
 pub fn cycle_hotkey() -> Option<HotkeyConfig> {
-    read(|s| s.cycle_hotkey)
+    read(|s| s.cycle_hotkey.clone())
 }
 
 pub fn set_cycle_hotkey(hotkey: Option<HotkeyConfig>) {
@@ -481,14 +517,30 @@ mod tests {
         let hk = HotkeyConfig {
             modifiers: MOD_CTRL_BIT | MOD_ALT_BIT,
             vk: 0x41, // 'A'
+            extra_vks: Vec::new(),
         };
         assert_eq!(hk.display_label(), "Ctrl+Alt+A");
 
         let f9 = HotkeyConfig {
             modifiers: 0,
             vk: 0x78, // F9
+            extra_vks: Vec::new(),
         };
         assert_eq!(f9.display_label(), "F9");
+
+        let chord = HotkeyConfig {
+            modifiers: MOD_ALT_BIT,
+            vk: 0xC0, // '`'
+            extra_vks: vec![0x31, 0x32], // '1', '2'
+        };
+        assert_eq!(chord.display_label(), "Alt+`+1+2");
+        assert!(chord.is_chord());
+
+        // Legacy settings.json without extra_vks must deserialize cleanly.
+        let legacy: HotkeyConfig =
+            serde_json::from_str(r#"{"modifiers":1,"vk":223}"#).expect("legacy JSON");
+        assert!(!legacy.is_chord());
+        assert_eq!(legacy.display_label(), "Alt+`");
     }
 
     #[test]

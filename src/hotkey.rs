@@ -4,7 +4,7 @@
 use crate::settings::HotkeyConfig;
 
 /// Result of the modal hotkey capture prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureResult {
     /// User pressed a valid hotkey combination.
     Set(HotkeyConfig),
@@ -673,7 +673,7 @@ mod windows_impl {
     }
 
     fn is_modifier_vk(vk: u32) -> bool {
-        MODIFIER_VKS.iter().any(|(mod_vk, _)| *mod_vk as u32 == vk)
+        settings::modifier_bit_for_vk(vk).is_some()
     }
 
     /// Keys safe to bind even without a modifier (F1-F24, Pause, ScrollLock, media).
@@ -690,10 +690,26 @@ mod windows_impl {
         }
     }
 
+    fn chord_preview(mods: u32, vks: &[u32]) -> String {
+        if vks.is_empty() {
+            modifier_preview(mods)
+        } else {
+            HotkeyConfig {
+                modifiers: mods,
+                vk: vks[0],
+                extra_vks: vks[1..].to_vec(),
+            }
+            .display_label()
+        }
+    }
+
     struct DialogState {
         current_label: String,
         preview: String,
         modifiers_active: bool,
+        held_vks: Vec<u32>,
+        chord_mods: u32,
+        chord_vks: Vec<u32>,
         dark_mode: bool,
         accent: AccentColors,
         dpi: u32,
@@ -716,37 +732,72 @@ mod windows_impl {
                     state.body_font = OwnedFont::new(-14, dpi, FW_NORMAL.0);
                 }),
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    // Ignore auto-repeat while a key is held down.
+                    if (lparam.0 & (1 << 30)) != 0 {
+                        return LRESULT(0);
+                    }
                     let vk = wparam.0 as u32;
                     let mods = current_modifiers();
 
-                    if vk == VK_ESCAPE.0 as u32 && mods == 0 {
-                        state.result = CaptureResult::Cancelled;
-                        return close_modal(hwnd, &state.done);
+                    if state.chord_vks.is_empty() && mods == 0 {
+                        if vk == VK_ESCAPE.0 as u32 {
+                            state.result = CaptureResult::Cancelled;
+                            return close_modal(hwnd, &state.done);
+                        }
+                        if vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32 {
+                            state.result = CaptureResult::Cleared;
+                            return close_modal(hwnd, &state.done);
+                        }
                     }
-                    if (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32) && mods == 0 {
-                        state.result = CaptureResult::Cleared;
-                        return close_modal(hwnd, &state.done);
-                    }
+
                     if is_modifier_vk(vk) {
-                        state.modifiers_active = mods != 0;
-                        state.preview = modifier_preview(mods);
-                        let _ = InvalidateRect(Some(hwnd), None, true);
-                        return LRESULT(0);
+                        state.chord_mods |= mods;
+                        state.modifiers_active = mods != 0 || !state.chord_vks.is_empty();
+                        state.preview = chord_preview(state.chord_mods, &state.chord_vks);
+                    } else {
+                        if !state.held_vks.contains(&vk) {
+                            state.held_vks.push(vk);
+                        }
+                        if !state.chord_vks.contains(&vk) {
+                            state.chord_vks.push(vk);
+                        }
+                        state.chord_mods |= mods;
+                        state.modifiers_active = true;
+                        state.preview = chord_preview(state.chord_mods, &state.chord_vks);
                     }
-                    if mods == 0 && !allowed_without_modifier(vk) {
-                        state.modifiers_active = false;
-                        state.preview = "Include Ctrl, Alt, Shift, Win (or use F1-F24)".to_string();
-                        let _ = InvalidateRect(Some(hwnd), None, true);
-                        return LRESULT(0);
-                    }
-                    state.result = CaptureResult::Set(HotkeyConfig { modifiers: mods, vk });
-                    close_modal(hwnd, &state.done)
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                    LRESULT(0)
                 }
                 WM_KEYUP | WM_SYSKEYUP => {
+                    let vk = wparam.0 as u32;
+                    state.held_vks.retain(|&k| k != vk);
                     let mods = current_modifiers();
-                    state.modifiers_active = mods != 0;
-                    state.preview = modifier_preview(mods);
-                    let _ = InvalidateRect(Some(hwnd), None, true);
+
+                    if mods == 0 && state.held_vks.is_empty() {
+                        if !state.chord_vks.is_empty() {
+                            let valid = state.chord_mods != 0
+                                || (state.chord_vks.len() == 1
+                                    && allowed_without_modifier(state.chord_vks[0]));
+                            if valid {
+                                state.result = CaptureResult::Set(HotkeyConfig {
+                                    modifiers: state.chord_mods,
+                                    vk: state.chord_vks[0],
+                                    extra_vks: state.chord_vks[1..].to_vec(),
+                                });
+                                return close_modal(hwnd, &state.done);
+                            }
+                            state.chord_vks.clear();
+                            state.chord_mods = 0;
+                            state.modifiers_active = false;
+                            state.preview =
+                                "Include Ctrl, Alt, Shift, Win (or use F1-F24)".to_string();
+                        } else {
+                            state.chord_mods = 0;
+                            state.modifiers_active = false;
+                            state.preview = modifier_preview(0);
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
                     LRESULT(0)
                 }
                 WM_PAINT => {
@@ -823,10 +874,14 @@ mod windows_impl {
             HOTKEY_CLIENT_H,
             |dpi, dark_mode, accent| DialogState {
                 current_label: current
-                    .map(|c| c.display_label())
+                    .as_ref()
+                    .map(HotkeyConfig::display_label)
                     .unwrap_or_else(|| "None".to_string()),
                 preview: "Press a key combination...".to_string(),
                 modifiers_active: false,
+                held_vks: Vec::new(),
+                chord_mods: 0,
+                chord_vks: Vec::new(),
                 dark_mode,
                 accent,
                 dpi,

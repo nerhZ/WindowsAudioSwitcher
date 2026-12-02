@@ -22,6 +22,7 @@ pub fn run() -> Result<(), String> {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::c_void;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use windows::core::{w, PCSTR, PCWSTR};
@@ -39,17 +40,19 @@ mod windows_impl {
         NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-        GetWindowLongPtrW, KillTimer, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenuEx,
-        TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR,
-        LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-        MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOWNORMAL,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
-        TRACK_POPUP_MENU_FLAGS, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
-        WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+        GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadImageW, PostMessageW, PostQuitMessage,
+        RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenuEx, TranslateMessage,
+        UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HHOOK, HICON, HMENU, IMAGE_ICON,
+        KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED,
+        MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON,
+        SM_CYICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WH_KEYBOARD_LL,
+        WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
+        WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     use crate::audio::{AudioDevice, AudioEngine, ComGuard};
@@ -74,6 +77,80 @@ mod windows_impl {
     const WM_UPDATE_TOOLTIP: u32 = WM_APP + 2;
     const WM_SHOW_BALLOON: u32 = WM_APP + 3;
     const WM_COMMIT_CYCLE: u32 = WM_APP + 4;
+    const WM_CYCLE_CHORD: u32 = WM_APP + 5;
+
+    struct ChordHookState {
+        hook_raw: usize,
+        hwnd_raw: usize,
+        config: HotkeyConfig,
+        held_vks: Vec<u32>,
+        triggered: bool,
+    }
+
+    static CHORD_HOOK: Mutex<Option<ChordHookState>> = Mutex::new(None);
+
+    fn chord_matches(config: &HotkeyConfig, held_vks: &[u32]) -> bool {
+        let held_mods: u32 = held_vks
+            .iter()
+            .filter_map(|&vk| settings::modifier_bit_for_vk(vk))
+            .fold(0, |acc, bit| acc | bit);
+        (held_mods & config.modifiers) == config.modifiers
+            && config.vks().all(|req| held_vks.contains(&req))
+    }
+
+    unsafe extern "system" fn ll_keyboard_proc(
+        n_code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if n_code < 0 {
+            return CallNextHookEx(None, n_code, wparam, lparam);
+        }
+        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
+            return CallNextHookEx(None, n_code, wparam, lparam);
+        }
+        let msg = wparam.0 as u32;
+        let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+        if !is_down && !is_up {
+            return CallNextHookEx(None, n_code, wparam, lparam);
+        }
+
+        let mut swallow = false;
+        if let Ok(mut guard) = CHORD_HOOK.try_lock() {
+            if let Some(state) = guard.as_mut() {
+                let vk = kb.vkCode;
+                if is_up {
+                    state.held_vks.retain(|&k| k != vk);
+                    if !chord_matches(&state.config, &state.held_vks) {
+                        state.triggered = false;
+                    }
+                } else {
+                    // Drop any stale keys missed across Alt+Tab / lock screen.
+                    state
+                        .held_vks
+                        .retain(|&k| k == vk || GetAsyncKeyState(k as i32) < 0);
+                    if !state.held_vks.contains(&vk) {
+                        state.held_vks.push(vk);
+                    }
+                    if chord_matches(&state.config, &state.held_vks) {
+                        if !state.triggered {
+                            state.triggered = true;
+                            post_msg(state.hwnd_raw, WM_CYCLE_CHORD, 0);
+                        }
+                        swallow = true;
+                    }
+                }
+            }
+        }
+
+        if swallow {
+            LRESULT(1)
+        } else {
+            CallNextHookEx(None, n_code, wparam, lparam)
+        }
+    }
 
     // Menu command IDs (non-overlapping ranges).
     const CMD_AUTOSTART: u32 = 1;
@@ -304,6 +381,13 @@ mod windows_impl {
                 }
                 self.hotkey_registered = false;
             }
+            if let Ok(mut guard) = CHORD_HOOK.lock() {
+                if let Some(state) = guard.take() {
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(HHOOK(state.hook_raw as *mut c_void));
+                    }
+                }
+            }
         }
 
         fn apply_hotkey(&mut self, config: Option<HotkeyConfig>, notify_on_error: bool) {
@@ -311,6 +395,40 @@ mod windows_impl {
             let Some(hk) = config else {
                 return;
             };
+            if hk.is_chord() {
+                match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
+                {
+                    Ok(hhook) => {
+                        if let Ok(mut guard) = CHORD_HOOK.lock() {
+                            *guard = Some(ChordHookState {
+                                hook_raw: hhook.0 as usize,
+                                hwnd_raw: self.hwnd.0 as usize,
+                                config: hk.clone(),
+                                held_vks: Vec::new(),
+                                triggered: false,
+                            });
+                        }
+                        log_line(&format!("hotkey: registered chord {}", hk.display_label()));
+                    }
+                    Err(err) => {
+                        log_line(&format!(
+                            "hotkey: failed to register {}: {err}",
+                            hk.display_label()
+                        ));
+                        if notify_on_error {
+                            self.show_balloon(
+                                "Hotkey Unavailable",
+                                &format!(
+                                    "Could not register {} - keyboard hook failed.",
+                                    hk.display_label()
+                                ),
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+
             let mods = HOT_KEY_MODIFIERS(hk.modifiers | MOD_NOREPEAT.0);
             match unsafe { RegisterHotKey(Some(self.hwnd), HOTKEY_CYCLE_ID, mods, hk.vk) } {
                 Ok(_) => {
@@ -508,9 +626,9 @@ mod windows_impl {
                 let existing = settings::cycle_hotkey();
                 this.unregister_hotkey();
 
-                match hotkey::capture_hotkey(existing) {
+                match hotkey::capture_hotkey(existing.clone()) {
                     CaptureResult::Set(hk) => {
-                        settings::set_cycle_hotkey(Some(hk));
+                        settings::set_cycle_hotkey(Some(hk.clone()));
                         this.apply_hotkey(Some(hk), true);
                     }
                     CaptureResult::Cleared => {
@@ -1097,6 +1215,10 @@ mod windows_impl {
                     return LRESULT(0);
                 }
                 WM_HOTKEY if wparam.0 as i32 == HOTKEY_CYCLE_ID => {
+                    state.cycle_device();
+                    return LRESULT(0);
+                }
+                WM_CYCLE_CHORD => {
                     state.cycle_device();
                     return LRESULT(0);
                 }
