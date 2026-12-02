@@ -52,7 +52,7 @@ mod windows_impl {
         TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WH_KEYBOARD_LL,
         WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
         WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+        WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use crate::audio::{AudioDevice, AudioEngine, ComGuard};
@@ -1343,10 +1343,11 @@ mod windows_impl {
         let state_raw = Box::into_raw(state);
 
         // Top-level hidden window (not HWND_MESSAGE) so we receive
-        // `TaskbarCreated` and `WM_SETTINGCHANGE` broadcasts.
+        // `TaskbarCreated` and `WM_SETTINGCHANGE` broadcasts. WS_EX_TOPMOST
+        // keeps the TrackPopupMenuEx popup above the taskbar in z-order if it ever overlaps.
         let hwnd = match unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 WINDOW_CLASS,
                 APP_TITLE,
                 WS_POPUP,

@@ -563,7 +563,9 @@ mod tests {
 
         // Legacy settings.json without extra_vks must deserialize cleanly.
         let legacy: HotkeyConfig =
-            serde_json::from_str(r#"{"modifiers":1,"vk":223}"#).expect("legacy JSON");
+            serde_json::from_str(r#"{"modifiers":1,"vk":192}"#).expect("legacy JSON");
+        assert_eq!(legacy.modifiers, MOD_ALT_BIT);
+        assert_eq!(legacy.vk, 0xC0);
         assert!(!legacy.is_chord());
         assert_eq!(legacy.display_label(), "Alt+`");
     }
