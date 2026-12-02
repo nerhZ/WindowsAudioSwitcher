@@ -671,20 +671,20 @@ mod windows_impl {
                     append_sep(settings_menu);
 
                     let hk_label = match snap.cycle_hotkey {
-                        Some(hk) => format!("Cycle hotkey: {}...", hk.display_label()),
-                        None => "Cycle hotkey: None...".to_string(),
+                        Some(hk) => format!("Cycle hotkey: {}", hk.display_label()),
+                        None => "Cycle hotkey: None".to_string(),
                     };
                     append_item(settings_menu, CMD_SET_HOTKEY, &hk_label);
 
                     let star_title = if snap.starred_devices.is_empty() {
-                        "Cycle devices...".to_string()
+                        "Cycle devices".to_string()
                     } else {
-                        format!("Cycle devices ({})...", snap.starred_devices.len())
+                        format!("Cycle devices ({})", snap.starred_devices.len())
                     };
                     append_item(settings_menu, CMD_EDIT_CYCLE_DEVICES, &star_title);
 
                     let delay_title = format!(
-                        "Cycle delay: {}...",
+                        "Cycle delay: {}",
                         settings::format_delay_label(snap.cycle_delay_ms)
                     );
                     append_item(settings_menu, CMD_SET_CYCLE_DELAY, &delay_title);
