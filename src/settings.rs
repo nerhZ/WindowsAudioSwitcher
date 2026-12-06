@@ -20,7 +20,7 @@ pub const MOD_WIN_BIT: u32 = 0x0008;
 pub const MAX_CYCLE_DELAY_MS: u32 = 10_000;
 const DEFAULT_CYCLE_DELAY_MS: u32 = 2_500;
 
-const MODIFIER_VKS: [(u32, u32); 11] = [
+pub const MODIFIER_VKS: [(u32, u32); 11] = [
     (0x11, MOD_CTRL_BIT),  // VK_CONTROL
     (0xA2, MOD_CTRL_BIT),  // VK_LCONTROL
     (0xA3, MOD_CTRL_BIT),  // VK_RCONTROL
@@ -82,13 +82,28 @@ impl HotkeyConfig {
         self.modifiers != 0 && self.extra_vks.is_empty()
     }
 
-    /// True when `held_vks` has the exact modifiers and all keys required by this binding.
-    pub fn matches_held_keys(&self, held_vks: &[u32]) -> bool {
+    /// True when `vk` is one of the bound non-modifier virtual-key codes.
+    pub fn contains_vk(&self, vk: u32) -> bool {
+        self.vks().any(|k| k == vk)
+    }
+
+    /// True when `held_vks` (plus any externally observed `extra_mods`) has the
+    /// exact modifiers and exact non-modifier keys required by this binding.
+    pub fn matches_held_keys_with_mods(&self, held_vks: &[u32], extra_mods: u32) -> bool {
         let held_mods: u32 = held_vks
             .iter()
             .filter_map(|&vk| modifier_bit_for_vk(vk))
-            .fold(0, |acc, bit| acc | bit);
-        held_mods == self.modifiers && self.vks().all(|req| held_vks.contains(&req))
+            .fold(extra_mods, |acc, bit| acc | bit);
+        held_mods == self.modifiers
+            && self.vks().all(|req| held_vks.contains(&req))
+            && held_vks
+                .iter()
+                .all(|&vk| modifier_bit_for_vk(vk).is_some() || self.contains_vk(vk))
+    }
+
+    /// True when `held_vks` has the exact modifiers and non-modifier keys required by this binding.
+    pub fn matches_held_keys(&self, held_vks: &[u32]) -> bool {
+        self.matches_held_keys_with_mods(held_vks, 0)
     }
 
     /// Human-readable label such as `"Ctrl+Alt+A"`, `"Alt+`+1"`, or `"F9"`.
@@ -101,6 +116,106 @@ impl HotkeyConfig {
             parts.push(vk_display_name(vk));
         }
         parts.join("+")
+    }
+}
+
+/// Action returned by [`HotkeyHookState`] for a keyboard hook event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookKeyEvent {
+    pub trigger: bool,
+    pub swallow: bool,
+}
+
+/// Stateful matcher for `WH_KEYBOARD_LL` hotkey blocking and multi-key chords.
+#[derive(Debug, Clone)]
+pub struct HotkeyHookState {
+    config: HotkeyConfig,
+    held_vks: Vec<u32>,
+    swallowed_vks: Vec<u32>,
+    triggered: bool,
+}
+
+impl HotkeyHookState {
+    pub fn new(config: HotkeyConfig) -> Self {
+        Self {
+            config,
+            held_vks: Vec::new(),
+            swallowed_vks: Vec::new(),
+            triggered: false,
+        }
+    }
+
+    pub fn on_key_up(&mut self, vk: u32) -> HookKeyEvent {
+        self.held_vks.retain(|&k| k != vk);
+        if !self.config.matches_held_keys(&self.held_vks) {
+            self.triggered = false;
+        }
+        let swallow = if let Some(pos) = self.swallowed_vks.iter().position(|&k| k == vk) {
+            self.swallowed_vks.remove(pos);
+            true
+        } else {
+            false
+        };
+        HookKeyEvent {
+            trigger: false,
+            swallow,
+        }
+    }
+
+    pub fn on_key_down(
+        &mut self,
+        vk: u32,
+        live_mods: u32,
+        is_physically_down: impl Fn(u32) -> bool,
+    ) -> HookKeyEvent {
+        let required_mods_live = self.config.modifiers != 0
+            && (live_mods & self.config.modifiers) == self.config.modifiers;
+        if self.config.modifiers != 0 && !required_mods_live {
+            self.swallowed_vks.clear();
+            self.triggered = false;
+        }
+        let keep_swallowed = self.config.modifiers == 0 || required_mods_live;
+        // Drop stale keys missed across Alt+Tab / lock screen, but keep swallowed
+        // keys while the required modifiers are still physically held.
+        self.held_vks.retain(|&k| {
+            (keep_swallowed && self.swallowed_vks.contains(&k)) || is_physically_down(k)
+        });
+
+        let was_held = self.held_vks.contains(&vk);
+        if !was_held {
+            self.held_vks.push(vk);
+        }
+
+        if self.swallowed_vks.contains(&vk) {
+            return HookKeyEvent {
+                trigger: false,
+                swallow: true,
+            };
+        }
+
+        if was_held || modifier_bit_for_vk(vk).is_some() || !self.config.contains_vk(vk) {
+            return HookKeyEvent {
+                trigger: false,
+                swallow: false,
+            };
+        }
+
+        if self.config.matches_held_keys_with_mods(&self.held_vks, live_mods) {
+            let trigger = !self.triggered;
+            self.triggered = true;
+            if !self.swallowed_vks.contains(&vk) {
+                self.swallowed_vks.push(vk);
+            }
+            return HookKeyEvent {
+                trigger,
+                swallow: true,
+            };
+        }
+
+        HookKeyEvent {
+            trigger: false,
+            swallow: false,
+        }
     }
 }
 
@@ -694,6 +809,8 @@ mod tests {
         assert!(alt_backtick.supports_blocking());
         assert!(alt_backtick.matches_held_keys(&[0xA4, 0xDF]));
         assert!(!alt_backtick.matches_held_keys(&[0xA2, 0xA4, 0xDF]));
+        assert!(!alt_backtick.matches_held_keys(&[0xA4, 0xDF, 0x09])); // extra Tab rejected
+        assert!(!alt_backtick.matches_held_keys_with_mods(&[0xA4, 0xDF], MOD_CTRL_BIT));
 
         let f9 = HotkeyConfig {
             modifiers: 0,
@@ -710,9 +827,152 @@ mod tests {
         assert!(!chord.supports_blocking());
         assert!(chord.matches_held_keys(&[0xA4, 0xDF, 0x31]));
         assert!(!chord.matches_held_keys(&[0xA4, 0xDF]));
+        assert!(!chord.matches_held_keys(&[0xA4, 0xDF, 0x31, 0x32]));
 
         assert!(!AppSettings::default().block_hotkey);
         let missing: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(!missing.block_hotkey);
+    }
+
+    #[test]
+    fn hotkey_hook_state_rejects_rollover_repeats_and_injected_mods() {
+        const VK_TAB: u32 = 0x09;
+        const VK_1: u32 = 0x31;
+        const VK_2: u32 = 0x32;
+        const VK_W: u32 = 0x57;
+        const VK_LCTRL: u32 = 0xA2;
+        const VK_LALT: u32 = 0xA4;
+        const VK_BACKTICK: u32 = 0xDF;
+
+        let alt_backtick = HotkeyConfig {
+            modifiers: MOD_ALT_BIT,
+            vk: VK_BACKTICK,
+            extra_vks: Vec::new(),
+        };
+
+        // 1. Key rollover (` -> Alt -> Tab) must not trigger or swallow Tab.
+        let mut hook = HotkeyHookState::new(alt_backtick.clone());
+        assert_eq!(
+            hook.on_key_down(VK_BACKTICK, 0, |_| false),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(
+            hook.on_key_down(VK_LALT, MOD_ALT_BIT, |k| k == VK_BACKTICK),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(
+            hook.on_key_down(VK_TAB, MOD_ALT_BIT, |k| matches!(k, VK_BACKTICK | VK_LALT)),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(hook.on_key_up(VK_TAB), HookKeyEvent { trigger: false, swallow: false });
+        assert_eq!(hook.on_key_up(VK_BACKTICK), HookKeyEvent { trigger: false, swallow: false });
+        assert_eq!(hook.on_key_up(VK_LALT), HookKeyEvent { trigger: false, swallow: false });
+
+        // 2. Ctrl+Alt+` then releasing Ctrl while holding ` must NOT fire on ` auto-repeat.
+        let mut hook = HotkeyHookState::new(alt_backtick.clone());
+        assert_eq!(
+            hook.on_key_down(VK_LCTRL, MOD_CTRL_BIT, |_| false),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(
+            hook.on_key_down(VK_LALT, MOD_CTRL_BIT | MOD_ALT_BIT, |k| k == VK_LCTRL),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(
+            hook.on_key_down(VK_BACKTICK, MOD_CTRL_BIT | MOD_ALT_BIT, |k| matches!(k, VK_LCTRL | VK_LALT)),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(hook.on_key_up(VK_LCTRL), HookKeyEvent { trigger: false, swallow: false });
+        assert_eq!(
+            hook.on_key_down(VK_BACKTICK, MOD_ALT_BIT, |k| matches!(k, VK_LALT | VK_BACKTICK)),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+
+        // 3. Externally held/injected Ctrl in live_mods prevents Alt+` from firing.
+        let mut hook = HotkeyHookState::new(alt_backtick.clone());
+        assert_eq!(
+            hook.on_key_down(VK_LALT, MOD_CTRL_BIT | MOD_ALT_BIT, |_| false),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(
+            hook.on_key_down(VK_BACKTICK, MOD_CTRL_BIT | MOD_ALT_BIT, |k| k == VK_LALT),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+
+        // 4. Swallowed ` survives stale-key pruning while Alt stays live, and won't double-trigger.
+        let mut hook = HotkeyHookState::new(alt_backtick.clone());
+        assert_eq!(
+            hook.on_key_down(VK_LALT, MOD_ALT_BIT, |_| false),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(
+            hook.on_key_down(VK_BACKTICK, MOD_ALT_BIT, |k| k == VK_LALT),
+            HookKeyEvent { trigger: true, swallow: true }
+        );
+        // Simulate OS reporting GetAsyncKeyState(VK_BACKTICK) == false because it was swallowed.
+        assert_eq!(
+            hook.on_key_down(VK_W, MOD_ALT_BIT, |k| k == VK_LALT),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(hook.on_key_up(VK_W), HookKeyEvent { trigger: false, swallow: false });
+        // Auto-repeat of ` must still be swallowed and must NOT re-trigger.
+        assert_eq!(
+            hook.on_key_down(VK_BACKTICK, MOD_ALT_BIT, |k| k == VK_LALT),
+            HookKeyEvent { trigger: false, swallow: true }
+        );
+        assert_eq!(hook.on_key_up(VK_BACKTICK), HookKeyEvent { trigger: false, swallow: true });
+        // Re-tapping ` while holding Alt triggers a second cycle.
+        assert_eq!(
+            hook.on_key_down(VK_BACKTICK, MOD_ALT_BIT, |k| k == VK_LALT),
+            HookKeyEvent { trigger: true, swallow: true }
+        );
+        assert_eq!(hook.on_key_up(VK_BACKTICK), HookKeyEvent { trigger: false, swallow: true });
+        assert_eq!(hook.on_key_up(VK_LALT), HookKeyEvent { trigger: false, swallow: false });
+
+        // 5. Missed key-up (e.g. UAC/lock screen) self-heals once Alt is no longer live.
+        let mut hook = HotkeyHookState::new(alt_backtick);
+        assert_eq!(
+            hook.on_key_down(VK_LALT, MOD_ALT_BIT, |_| false),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(
+            hook.on_key_down(VK_BACKTICK, MOD_ALT_BIT, |k| k == VK_LALT),
+            HookKeyEvent { trigger: true, swallow: true }
+        );
+        // Alt and ` released behind lock screen without hook seeing key-ups.
+        assert_eq!(
+            hook.on_key_down(VK_BACKTICK, 0, |_| false),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+
+        // 6. Multi-key chord (Alt+`+1) rejects extra keys and repeats on tapping 1.
+        let chord = HotkeyConfig {
+            modifiers: MOD_ALT_BIT,
+            vk: VK_BACKTICK,
+            extra_vks: vec![VK_1],
+        };
+        let mut hook = HotkeyHookState::new(chord);
+        assert_eq!(
+            hook.on_key_down(VK_LALT, MOD_ALT_BIT, |_| false),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(
+            hook.on_key_down(VK_BACKTICK, MOD_ALT_BIT, |k| k == VK_LALT),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(
+            hook.on_key_down(VK_1, MOD_ALT_BIT, |k| matches!(k, VK_LALT | VK_BACKTICK)),
+            HookKeyEvent { trigger: true, swallow: true }
+        );
+        assert_eq!(
+            hook.on_key_down(VK_2, MOD_ALT_BIT, |k| matches!(k, VK_LALT | VK_BACKTICK | VK_1)),
+            HookKeyEvent { trigger: false, swallow: false }
+        );
+        assert_eq!(hook.on_key_up(VK_2), HookKeyEvent { trigger: false, swallow: false });
+        assert_eq!(hook.on_key_up(VK_1), HookKeyEvent { trigger: false, swallow: true });
+        assert_eq!(
+            hook.on_key_down(VK_1, MOD_ALT_BIT, |k| matches!(k, VK_LALT | VK_BACKTICK)),
+            HookKeyEvent { trigger: true, swallow: true }
+        );
     }
 }

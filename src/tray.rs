@@ -82,13 +82,17 @@ mod windows_impl {
     struct ChordHookState {
         hook_raw: usize,
         hwnd_raw: usize,
-        config: HotkeyConfig,
-        held_vks: Vec<u32>,
-        swallowed_vks: Vec<u32>,
-        triggered: bool,
+        matcher: settings::HotkeyHookState,
     }
 
     static CHORD_HOOK: Mutex<Option<ChordHookState>> = Mutex::new(None);
+
+    fn live_modifier_bits() -> u32 {
+        settings::MODIFIER_VKS
+            .iter()
+            .filter(|&&(vk, _)| unsafe { GetAsyncKeyState(vk as i32) < 0 })
+            .fold(0, |acc, &(_, bit)| acc | bit)
+    }
 
     unsafe extern "system" fn ll_keyboard_proc(
         n_code: i32,
@@ -113,37 +117,17 @@ mod windows_impl {
         if let Ok(mut guard) = CHORD_HOOK.try_lock() {
             if let Some(state) = guard.as_mut() {
                 let vk = kb.vkCode;
-                if is_up {
-                    state.held_vks.retain(|&k| k != vk);
-                    if !state.config.matches_held_keys(&state.held_vks) {
-                        state.triggered = false;
-                    }
-                    if let Some(pos) = state.swallowed_vks.iter().position(|&k| k == vk) {
-                        state.swallowed_vks.remove(pos);
-                        swallow = true;
-                    }
+                let ev = if is_up {
+                    state.matcher.on_key_up(vk)
                 } else {
-                    // Drop any stale keys missed across Alt+Tab / lock screen.
-                    state
-                        .held_vks
-                        .retain(|&k| k == vk || GetAsyncKeyState(k as i32) < 0);
-                    if !state.held_vks.contains(&vk) {
-                        state.held_vks.push(vk);
-                    }
-                    // Never swallow modifier keys so Alt+Tab / Ctrl / Shift combos always work.
-                    if settings::modifier_bit_for_vk(vk).is_none()
-                        && state.config.matches_held_keys(&state.held_vks)
-                    {
-                        if !state.triggered {
-                            state.triggered = true;
-                            post_msg(state.hwnd_raw, WM_CYCLE_CHORD, 0);
-                        }
-                        if !state.swallowed_vks.contains(&vk) {
-                            state.swallowed_vks.push(vk);
-                        }
-                        swallow = true;
-                    }
+                    state.matcher.on_key_down(vk, live_modifier_bits(), |k| {
+                        GetAsyncKeyState(k as i32) < 0
+                    })
+                };
+                if ev.trigger {
+                    post_msg(state.hwnd_raw, WM_CYCLE_CHORD, 0);
                 }
+                swallow = ev.swallow;
             }
         }
 
@@ -184,6 +168,7 @@ mod windows_impl {
         candidates: Vec<(String, String)>,
         index: usize,
         initial_default_id: Option<String>,
+        source: &'static str,
     }
 
     impl PendingCycle {
@@ -405,10 +390,7 @@ mod windows_impl {
                             *guard = Some(ChordHookState {
                                 hook_raw: hhook.0 as usize,
                                 hwnd_raw: self.hwnd.0 as usize,
-                                config: hk.clone(),
-                                held_vks: Vec::new(),
-                                swallowed_vks: Vec::new(),
-                                triggered: false,
+                                matcher: settings::HotkeyHookState::new(hk.clone()),
                             });
                         }
                         if hk.is_chord() {
@@ -468,6 +450,7 @@ mod windows_impl {
             target_id: &str,
             target_name: &str,
             current_id: Option<&str>,
+            source: &str,
         ) -> bool {
             let Some(engine) = &self.audio else {
                 return false;
@@ -476,6 +459,7 @@ mod windows_impl {
                 log_line(&format!("audio: switch to '{target_name}' failed: {err}"));
                 return false;
             }
+            log_line(&format!("audio: switched to '{target_name}' ({source})"));
             if settings::unmute_on_switch_enabled() {
                 match engine.unmute_device(target_id) {
                     Ok(true) => log_line(&format!("audio: unmuted '{target_name}'")),
@@ -496,7 +480,7 @@ mod windows_impl {
             osd::hide();
         }
 
-        fn build_cycle_candidates(&self) -> Option<PendingCycle> {
+        fn build_cycle_candidates(&self, source: &'static str) -> Option<PendingCycle> {
             let devices = self
                 .audio
                 .as_ref()
@@ -542,20 +526,21 @@ mod windows_impl {
                 candidates,
                 index,
                 initial_default_id: current_default,
+                source,
             })
         }
 
         /// Cycle to the next starred device (or toggle last 2 / next visible
         /// device if fewer than 2 active devices are starred). When `cycle_delay_ms > 0`,
         /// previews the selection in the OSD and commits once the countdown expires.
-        fn cycle_device(&mut self) {
+        fn cycle_device(&mut self, source: &'static str) {
             if self.dialog_open {
                 return;
             }
             let delay_ms = settings::cycle_delay_ms();
             if delay_ms == 0 {
                 self.cancel_pending_cycle();
-                let Some(pending) = self.build_cycle_candidates() else {
+                let Some(pending) = self.build_cycle_candidates(source) else {
                     return;
                 };
                 let total = pending.candidates.len();
@@ -564,6 +549,7 @@ mod windows_impl {
                     target_id,
                     target_name,
                     pending.initial_default_id.as_deref(),
+                    source,
                 ) && settings::show_switch_osd_enabled()
                 {
                     osd::show_instant(target_name, pending.index, total);
@@ -573,8 +559,9 @@ mod windows_impl {
 
             if let Some(pending) = &mut self.pending_cycle {
                 pending.index = (pending.index + 1) % pending.candidates.len();
+                pending.source = source;
             } else {
-                let Some(pending) = self.build_cycle_candidates() else {
+                let Some(pending) = self.build_cycle_candidates(source) else {
                     return;
                 };
                 self.pending_cycle = Some(pending);
@@ -611,6 +598,7 @@ mod windows_impl {
                 target_id,
                 target_name,
                 pending.initial_default_id.as_deref(),
+                pending.source,
             ) && settings::show_switch_osd_enabled()
             {
                 osd::show_confirmed(target_name, pending.index, pending.candidates.len());
@@ -1002,6 +990,7 @@ mod windows_impl {
                                 &device.id,
                                 &device.name,
                                 current_default_id.as_deref(),
+                                "menu",
                             );
                         }
                     }
@@ -1219,17 +1208,17 @@ mod windows_impl {
                     let mouse_msg = (lparam.0 & 0xFFFF) as u32;
                     match mouse_msg {
                         WM_LBUTTONUP | WM_RBUTTONUP => state.show_context_menu(),
-                        WM_MBUTTONUP => state.cycle_device(),
+                        WM_MBUTTONUP => state.cycle_device("middle-click"),
                         _ => {}
                     }
                     return LRESULT(0);
                 }
                 WM_HOTKEY if wparam.0 as i32 == HOTKEY_CYCLE_ID => {
-                    state.cycle_device();
+                    state.cycle_device("hotkey");
                     return LRESULT(0);
                 }
                 WM_CYCLE_CHORD => {
-                    state.cycle_device();
+                    state.cycle_device("hotkey hook");
                     return LRESULT(0);
                 }
                 WM_UPDATE_TOOLTIP => {
