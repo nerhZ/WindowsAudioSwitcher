@@ -168,13 +168,35 @@ impl HotkeyHookState {
         live_mods: u32,
         is_physically_down: impl Fn(u32) -> bool,
     ) -> HookKeyEvent {
-        let required_mods_live = self.config.modifiers != 0
-            && (live_mods & self.config.modifiers) == self.config.modifiers;
-        if self.config.modifiers != 0 && !required_mods_live {
-            self.swallowed_vks.clear();
-            self.triggered = false;
+        self.on_key_down_lazy(vk, || live_mods, is_physically_down)
+    }
+
+    /// Like [`Self::on_key_down`], but only samples live modifiers when the
+    /// event actually needs them (bound keys or active swallowed/triggered
+    /// state), avoiding system calls for unrelated key presses.
+    pub fn on_key_down_lazy(
+        &mut self,
+        vk: u32,
+        compute_live_mods: impl FnOnce() -> u32,
+        is_physically_down: impl Fn(u32) -> bool,
+    ) -> HookKeyEvent {
+        let mut compute_live_mods = Some(compute_live_mods);
+        let mut live_mods_cache: Option<u32> = None;
+
+        let mut keep_swallowed = self.config.modifiers == 0;
+        if self.config.modifiers != 0
+            && (!self.swallowed_vks.is_empty() || self.triggered)
+        {
+            let live_mods = *live_mods_cache
+                .get_or_insert_with(|| (compute_live_mods.take().unwrap())());
+            let required_mods_live =
+                (live_mods & self.config.modifiers) == self.config.modifiers;
+            if !required_mods_live {
+                self.swallowed_vks.clear();
+                self.triggered = false;
+            }
+            keep_swallowed = required_mods_live;
         }
-        let keep_swallowed = self.config.modifiers == 0 || required_mods_live;
         // Drop stale keys missed across Alt+Tab / lock screen, but keep swallowed
         // keys while the required modifiers are still physically held.
         self.held_vks.retain(|&k| {
@@ -200,7 +222,12 @@ impl HotkeyHookState {
             };
         }
 
-        if self.config.matches_held_keys_with_mods(&self.held_vks, live_mods) {
+        let live_mods = *live_mods_cache
+            .get_or_insert_with(|| (compute_live_mods.take().unwrap())());
+        if self
+            .config
+            .matches_held_keys_with_mods(&self.held_vks, live_mods)
+        {
             let trigger = !self.triggered;
             self.triggered = true;
             if !self.swallowed_vks.contains(&vk) {
@@ -313,7 +340,11 @@ fn save_to_disk(settings: &AppSettings) {
     }
     match serde_json::to_string_pretty(settings) {
         Ok(json) => {
-            if let Err(err) = std::fs::write(&path, json) {
+            let tmp_path = path.with_extension("json.tmp");
+            if let Err(err) = std::fs::write(&tmp_path, json)
+                .and_then(|_| std::fs::rename(&tmp_path, &path))
+            {
+                let _ = std::fs::remove_file(&tmp_path);
                 log_line(&format!("settings: write failed: {err}"));
             }
         }

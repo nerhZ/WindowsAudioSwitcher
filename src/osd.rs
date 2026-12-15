@@ -37,11 +37,11 @@ mod windows_impl {
         DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DC_BRUSH, DeleteDC,
         DeleteObject, Ellipse, EndPaint, GetDC, GetStockObject, GetTextExtentPoint32W,
-        RedrawWindow, ReleaseDC, SelectObject, SetBkMode, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, NULL_PEN,
-        PAINTSTRUCT, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
+        RedrawWindow, ReleaseDC, SelectObject, SetBkMode, SetDCBrushColor, DT_CENTER,
+        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD,
+        HDC, HFONT, NULL_PEN, PAINTSTRUCT, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -284,28 +284,23 @@ mod windows_impl {
                 let start_x = rc.right / 2 - ((state.total as i32 - 1) * spacing) / 2;
 
                 let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-                let active_brush = CreateSolidBrush(bar_color);
-                let inactive_brush = CreateSolidBrush(pal.dot_inactive);
+                let old_brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
 
                 for i in 0..state.total {
                     let cx = start_x + (i as i32) * spacing;
                     let is_active = i == state.index;
                     let d = if is_active { active_d } else { inactive_d };
                     let r = d / 2;
-                    let old_brush = SelectObject(
-                        hdc,
-                        if is_active {
-                            active_brush.into()
-                        } else {
-                            inactive_brush.into()
-                        },
-                    );
+                    let color = if is_active {
+                        bar_color
+                    } else {
+                        pal.dot_inactive
+                    };
+                    let _ = SetDCBrushColor(hdc, color);
                     let _ = Ellipse(hdc, cx - r, dots_y - r, cx - r + d, dots_y - r + d);
-                    SelectObject(hdc, old_brush);
                 }
 
-                let _ = DeleteObject(active_brush.into());
-                let _ = DeleteObject(inactive_brush.into());
+                SelectObject(hdc, old_brush);
                 SelectObject(hdc, old_pen);
             } else {
                 draw_text(

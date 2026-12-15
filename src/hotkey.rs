@@ -168,12 +168,13 @@ mod windows_impl {
         DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-        FrameRect, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, SelectObject,
-        SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-        DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-        DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
-        HDC, HFONT, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
+        GetStockObject, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, SelectObject,
+        SetBkMode, SetDCBrushColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        DC_BRUSH, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS,
+        DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE,
+        FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
@@ -421,15 +422,19 @@ mod windows_impl {
     }
 
     pub(crate) unsafe fn fill_solid(hdc: HDC, rect: RECT, color: COLORREF) {
-        let brush = CreateSolidBrush(color);
+        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+        let _ = SetDCBrushColor(hdc, color);
         FillRect(hdc, &rect, brush);
-        let _ = DeleteObject(brush.into());
+        SelectObject(hdc, old_brush);
     }
 
     pub(crate) unsafe fn frame_solid(hdc: HDC, rect: RECT, color: COLORREF) {
-        let brush = CreateSolidBrush(color);
+        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+        let _ = SetDCBrushColor(hdc, color);
         FrameRect(hdc, &rect, brush);
-        let _ = DeleteObject(brush.into());
+        SelectObject(hdc, old_brush);
     }
 
     pub(crate) unsafe fn draw_text(

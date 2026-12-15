@@ -11,6 +11,9 @@ $version = $Matches[1]
 
 Write-Host "Building release binary (v$version)..."
 cargo build --release
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}
 
 New-Item -ItemType Directory -Force "dist-installer" | Out-Null
 
@@ -41,6 +44,9 @@ if (Test-Path $keyPath) {
     }
     Write-Host "Signing installer..."
     cargo run --quiet --manifest-path tools/signer/Cargo.toml -- $installer
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
 } else {
     Write-Warning "No signing key at $keyPath - built unsigned installer at $installer"
 }

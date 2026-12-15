@@ -26,14 +26,16 @@ mod windows_impl {
     use std::time::{Duration, Instant};
 
     use windows::core::{w, PCSTR, PCWSTR};
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
-        VK_CONTROL, VK_SHIFT,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{
         ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
@@ -42,17 +44,17 @@ mod windows_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadImageW, PostMessageW, PostQuitMessage,
-        RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+        GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadImageW, PeekMessageW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
         SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenuEx, TranslateMessage,
         UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HHOOK, HICON, HMENU, IMAGE_ICON,
         KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED,
-        MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON,
-        SM_CYICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WH_KEYBOARD_LL,
-        WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
-        WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXICON,
+        SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
+        WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use crate::audio::{AudioDevice, AudioEngine, ComGuard};
@@ -78,6 +80,7 @@ mod windows_impl {
     const WM_SHOW_BALLOON: u32 = WM_APP + 3;
     const WM_COMMIT_CYCLE: u32 = WM_APP + 4;
     const WM_CYCLE_CHORD: u32 = WM_APP + 5;
+    const WM_DEFERRED_INIT: u32 = WM_APP + 6;
 
     struct ChordHookState {
         hook_raw: usize,
@@ -88,10 +91,21 @@ mod windows_impl {
     static CHORD_HOOK: Mutex<Option<ChordHookState>> = Mutex::new(None);
 
     fn live_modifier_bits() -> u32 {
-        settings::MODIFIER_VKS
-            .iter()
-            .filter(|&&(vk, _)| unsafe { GetAsyncKeyState(vk as i32) < 0 })
-            .fold(0, |acc, &(_, bit)| acc | bit)
+        let mut bits = 0u32;
+        let is_down = |vk: i32| unsafe { GetAsyncKeyState(vk) < 0 };
+        if is_down(VK_CONTROL.0 as i32) {
+            bits |= settings::MOD_CTRL_BIT;
+        }
+        if is_down(VK_MENU.0 as i32) {
+            bits |= settings::MOD_ALT_BIT;
+        }
+        if is_down(VK_SHIFT.0 as i32) {
+            bits |= settings::MOD_SHIFT_BIT;
+        }
+        if is_down(VK_LWIN.0 as i32) || is_down(VK_RWIN.0 as i32) {
+            bits |= settings::MOD_WIN_BIT;
+        }
+        bits
     }
 
     unsafe extern "system" fn ll_keyboard_proc(
@@ -120,9 +134,11 @@ mod windows_impl {
                 let ev = if is_up {
                     state.matcher.on_key_up(vk)
                 } else {
-                    state.matcher.on_key_down(vk, live_modifier_bits(), |k| {
-                        GetAsyncKeyState(k as i32) < 0
-                    })
+                    state
+                        .matcher
+                        .on_key_down_lazy(vk, live_modifier_bits, |k| {
+                            GetAsyncKeyState(k as i32) < 0
+                        })
                 };
                 if ev.trigger {
                     post_msg(state.hwnd_raw, WM_CYCLE_CHORD, 0);
@@ -186,11 +202,13 @@ mod windows_impl {
         hwnd: HWND,
         icon: HICON,
         taskbar_created_msg: u32,
+        uxtheme: Option<HMODULE>,
         tray_added: bool,
         add_error_logged: bool,
         menu_open: bool,
         dialog_open: bool,
         hotkey_registered: bool,
+        autostart_enabled: bool,
         tooltip: String,
         previous_device_id: Option<String>,
         last_known_default_id: Option<String>,
@@ -293,6 +311,25 @@ mod windows_impl {
             }
         }
 
+        /// Run non-critical startup work after the tray icon is already visible:
+        /// Task Scheduler reconciliation, temp cleanup, initial audio sync,
+        /// notification callback registration, and hotkey registration.
+        fn deferred_init(&mut self) {
+            self.autostart_enabled = autostart::sync_on_startup();
+            updater::cleanup_temp_installers();
+            self.sync_all_split_roles();
+            self.refresh_tooltip();
+            let hwnd_raw = self.hwnd.0 as usize;
+            if let Some(engine) = &mut self.audio {
+                if let Err(err) = engine.register_change_callback(move || {
+                    post_msg(hwnd_raw, WM_UPDATE_TOOLTIP, 0);
+                }) {
+                    log_line(&format!("audio: tooltip watcher unavailable: {err}"));
+                }
+            }
+            self.apply_hotkey(settings::cycle_hotkey(), false);
+        }
+
         /// Unify split Console/Multimedia/Communications roles for render
         /// (`input = false`) or capture (`input = true`) endpoints.
         fn sync_split_roles(&mut self, input: bool) {
@@ -368,11 +405,10 @@ mod windows_impl {
                 }
                 self.hotkey_registered = false;
             }
-            if let Ok(mut guard) = CHORD_HOOK.lock() {
-                if let Some(state) = guard.take() {
-                    unsafe {
-                        let _ = UnhookWindowsHookEx(HHOOK(state.hook_raw as *mut c_void));
-                    }
+            let mut guard = CHORD_HOOK.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(state) = guard.take() {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(HHOOK(state.hook_raw as *mut c_void));
                 }
             }
         }
@@ -386,13 +422,12 @@ mod windows_impl {
                 match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
                 {
                     Ok(hhook) => {
-                        if let Ok(mut guard) = CHORD_HOOK.lock() {
-                            *guard = Some(ChordHookState {
-                                hook_raw: hhook.0 as usize,
-                                hwnd_raw: self.hwnd.0 as usize,
-                                matcher: settings::HotkeyHookState::new(hk.clone()),
-                            });
-                        }
+                        let mut guard = CHORD_HOOK.lock().unwrap_or_else(|p| p.into_inner());
+                        *guard = Some(ChordHookState {
+                            hook_raw: hhook.0 as usize,
+                            hwnd_raw: self.hwnd.0 as usize,
+                            matcher: settings::HotkeyHookState::new(hk.clone()),
+                        });
                         if hk.is_chord() {
                             log_line(&format!("hotkey: registered chord {}", hk.display_label()));
                         } else {
@@ -751,7 +786,7 @@ mod windows_impl {
                         settings_menu,
                         CMD_AUTOSTART,
                         "Start with Windows",
-                        autostart::is_enabled(),
+                        self.autostart_enabled,
                     );
                     append_checked(
                         settings_menu,
@@ -865,17 +900,20 @@ mod windows_impl {
             match cmd {
                 0 => {}
                 CMD_AUTOSTART => {
-                    let enabled = autostart::is_enabled();
+                    let enabled = self.autostart_enabled;
                     let res = if enabled {
                         autostart::disable()
                     } else {
                         autostart::enable()
                     };
                     match res {
-                        Ok(_) => log_line(&format!(
-                            "autostart: {}",
-                            if enabled { "disabled" } else { "enabled" }
-                        )),
+                        Ok(_) => {
+                            self.autostart_enabled = !enabled;
+                            log_line(&format!(
+                                "autostart: {}",
+                                if enabled { "disabled" } else { "enabled" }
+                            ));
+                        }
                         Err(err) => log_line(&format!(
                             "autostart: {} failed: {err}",
                             if enabled { "disable" } else { "enable" }
@@ -1137,11 +1175,11 @@ mod windows_impl {
 
     /// Enable (`init = true`) or refresh (`init = false`) native Windows 10/11
     /// Light/Dark menu rendering via `uxtheme.dll` (no-op on older builds).
-    fn sync_menu_theme(init: bool) {
+    fn sync_menu_theme(init: bool, uxtheme: Option<HMODULE>) {
+        let Some(uxtheme) = uxtheme else {
+            return;
+        };
         unsafe {
-            let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) else {
-                return;
-            };
             if init {
                 // Ordinal 135: SetPreferredAppMode(AllowDark = 1)
                 if let Some(proc) = GetProcAddress(uxtheme, PCSTR(135 as *const u8)) {
@@ -1222,8 +1260,26 @@ mod windows_impl {
                     return LRESULT(0);
                 }
                 WM_UPDATE_TOOLTIP => {
+                    // One device change fires notifications per role (and our own
+                    // switch adds more). Drain all queued duplicates and refresh once.
+                    let mut pending = MSG::default();
+                    while unsafe {
+                        PeekMessageW(
+                            &mut pending,
+                            Some(hwnd),
+                            WM_UPDATE_TOOLTIP,
+                            WM_UPDATE_TOOLTIP,
+                            PM_REMOVE,
+                        )
+                    }
+                    .as_bool()
+                    {}
                     state.sync_all_split_roles();
                     state.refresh_tooltip();
+                    return LRESULT(0);
+                }
+                WM_DEFERRED_INIT => {
+                    state.deferred_init();
                     return LRESULT(0);
                 }
                 WM_SHOW_BALLOON => {
@@ -1242,7 +1298,7 @@ mod windows_impl {
                     if lparam.0 != 0 {
                         let param = PCWSTR(lparam.0 as *const u16);
                         if String::from_utf16_lossy(param.as_wide()) == "ImmersiveColorSet" {
-                            sync_menu_theme(false);
+                            sync_menu_theme(false, state.uxtheme);
                         }
                     }
                     return LRESULT(0);
@@ -1271,11 +1327,8 @@ mod windows_impl {
 
     pub fn run() -> Result<(), String> {
         let _com = ComGuard::new()?;
-        sync_menu_theme(true);
-
-        // Sync/migrate Scheduled Task autostart and clean up stale %TEMP% installers.
-        autostart::sync_on_startup();
-        updater::cleanup_temp_installers();
+        let uxtheme = unsafe { LoadLibraryW(w!("uxtheme.dll")) }.ok();
+        sync_menu_theme(true, uxtheme);
 
         let audio = match AudioEngine::new() {
             Ok(engine) => Some(engine),
@@ -1316,11 +1369,13 @@ mod windows_impl {
             hwnd: HWND::default(),
             icon,
             taskbar_created_msg,
+            uxtheme,
             tray_added: false,
             add_error_logged: false,
             menu_open: false,
             dialog_open: false,
             hotkey_registered: false,
+            autostart_enabled: false,
             tooltip: "Windows Audio Switcher".to_string(),
             previous_device_id: None,
             last_known_default_id: None,
@@ -1362,26 +1417,16 @@ mod windows_impl {
         unsafe {
             let state = &mut *state_raw;
 
-            // Unify any split roles present at logon, then sync the tooltip.
-            state.sync_all_split_roles();
-            state.refresh_tooltip();
-            if let Some(engine) = &mut state.audio {
-                if let Err(err) = engine.register_change_callback(move || {
-                    post_msg(hwnd_raw, WM_UPDATE_TOOLTIP, 0);
-                }) {
-                    log_line(&format!("audio: tooltip watcher unavailable: {err}"));
-                }
-            }
-
-            // Register saved cycle hotkey if configured.
-            state.apply_hotkey(settings::cycle_hotkey(), false);
-
-            // Add the tray icon immediately; if Explorer's taskbar isn't ready yet
+            // Show the tray icon immediately; if Explorer's taskbar isn't ready yet
             // (early Scheduled Task logon), retry every 500ms until it succeeds.
             if !state.add_tray_icon() {
                 let _ = SetTimer(Some(hwnd), TIMER_RETRY_TRAY, RETRY_INTERVAL_MS, None);
             }
         }
+
+        // Defer Task Scheduler reconciliation, temp cleanup, initial audio sync,
+        // callback registration, and hotkey setup until after the icon is visible.
+        post_msg(hwnd_raw, WM_DEFERRED_INIT, 0);
 
         updater::spawn_update_check(move || post_msg(hwnd_raw, WM_CLOSE, 0));
 

@@ -29,7 +29,9 @@ pub fn disable() -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn sync_on_startup() {}
+pub fn sync_on_startup() -> bool {
+    false
+}
 
 /// Escape characters that are special in XML element text.
 pub fn xml_escape(input: &str) -> String {
@@ -259,18 +261,24 @@ mod windows_impl {
     ///    new Scheduled Task so upgrades inherit the user's autostart choice.
     /// 2. If the Scheduled Task is enabled but points to a stale executable
     ///    path, refresh it in place.
-    pub fn sync_on_startup() {
+    ///
+    /// Returns whether autostart is enabled so the tray can cache it without
+    /// re-querying Task Scheduler on every menu open.
+    pub fn sync_on_startup() -> bool {
         if let Some(was_enabled) = check_legacy_run_entry() {
             if was_enabled {
                 match enable() {
-                    Ok(_) => log_line(
-                        "autostart: migrated legacy HKCU\\Run entry to Scheduled Task",
-                    ),
-                    Err(err) => log_line(&format!(
-                        "autostart: failed to migrate legacy Run entry: {err}"
-                    )),
+                    Ok(_) => {
+                        log_line("autostart: migrated legacy HKCU\\Run entry to Scheduled Task");
+                        return true;
+                    }
+                    Err(err) => {
+                        log_line(&format!(
+                            "autostart: failed to migrate legacy Run entry: {err}"
+                        ));
+                        return get_enabled_task().is_some();
+                    }
                 }
-                return;
             } else {
                 remove_legacy_run_entry();
             }
@@ -278,10 +286,10 @@ mod windows_impl {
 
         // Refresh path if task exists, is enabled, and points somewhere else.
         let Some(task) = get_enabled_task() else {
-            return;
+            return false;
         };
         let Ok(exe) = current_exe_string() else {
-            return;
+            return true;
         };
         let expected_tag = format!("<Command>{}</Command>", xml_escape(&exe));
         let xml_matches = unsafe { task.Xml() }
@@ -294,6 +302,7 @@ mod windows_impl {
                 log_line("autostart: refreshed Scheduled Task path");
             }
         }
+        true
     }
 
     fn open_hkcu(subkey: PCWSTR, access: REG_SAM_FLAGS) -> Option<RegKeyGuard> {

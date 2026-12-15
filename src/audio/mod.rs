@@ -116,9 +116,9 @@ mod windows_impl {
         pub fn new() -> Result<Self, String> {
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr.is_ok() {
-                Ok(Self {
-                    owns_init: hr.0 == 0,
-                })
+                // Both S_OK and S_FALSE (already initialized on this thread) increment
+                // the COM init count and must be balanced by CoUninitialize.
+                Ok(Self { owns_init: true })
             } else if hr.0 == RPC_E_CHANGED_MODE {
                 Ok(Self { owns_init: false })
             } else {
@@ -422,8 +422,8 @@ mod tests {
 
         let guard = ComGuard::new().expect("apartment init must reuse existing apartment");
         assert!(
-            !guard.owns_init,
-            "guard must not uninitialize an apartment it did not create"
+            guard.owns_init,
+            "guard must balance its own S_FALSE init with CoUninitialize"
         );
         drop(guard);
 
