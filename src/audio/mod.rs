@@ -106,8 +106,10 @@ mod windows_impl {
     // RPC_E_CHANGED_MODE: the thread is already in a different apartment.
     const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 
-    /// RAII guard for `CoInitializeEx` / `CoUninitialize`. Only uninitializes
-    /// COM if this guard actually initialized the apartment (`S_OK`).
+    /// RAII guard for `CoInitializeEx` / `CoUninitialize`. Balances any
+    /// successful init (`S_OK` or `S_FALSE`) with `CoUninitialize`, and skips
+    /// `CoUninitialize` only when COM was already in another apartment
+    /// (`RPC_E_CHANGED_MODE`).
     pub struct ComGuard {
         pub(crate) owns_init: bool,
     }

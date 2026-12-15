@@ -150,7 +150,6 @@ mod windows_impl {
     }
 
     fn root_task_folder() -> Result<ITaskFolder, String> {
-        let _com = ComGuard::new()?;
         let service: ITaskService =
             unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|err| format!("CoCreateInstance(TaskScheduler): {err}"))?;
@@ -202,13 +201,24 @@ mod windows_impl {
         Ok(path.to_string_lossy().into_owned())
     }
 
-    fn get_enabled_task() -> Option<IRegisteredTask> {
+    /// Keeps the COM apartment alive while the task interface is in use.
+    /// Fields drop in declaration order: `task` is released before `_com`
+    /// calls `CoUninitialize`.
+    struct EnabledTask {
+        task: IRegisteredTask,
+        _com: ComGuard,
+    }
+
+    fn get_enabled_task() -> Option<EnabledTask> {
+        let com = ComGuard::new().ok()?;
         let folder = root_task_folder().ok()?;
         let task = unsafe { folder.GetTask(&BSTR::from(TASK_NAME)) }.ok()?;
-        unsafe { task.Enabled() }
-            .ok()?
-            .as_bool()
-            .then_some(task)
+        let enabled = unsafe { task.Enabled() }.ok()?.as_bool();
+        if enabled {
+            Some(EnabledTask { task, _com: com })
+        } else {
+            None
+        }
     }
 
     /// True if the Scheduled Task exists and is enabled.
@@ -219,6 +229,7 @@ mod windows_impl {
     /// Register (or update) the per-user Logon Scheduled Task and clean up any
     /// legacy `HKCU\...\Run` entry.
     pub fn enable() -> Result<(), String> {
+        let _com = ComGuard::new()?;
         let folder = root_task_folder()?;
         let sid = current_user_sid()?;
         let exe = current_exe_string()?;
@@ -244,6 +255,7 @@ mod windows_impl {
 
     /// Delete the Scheduled Task (and any legacy `HKCU\...\Run` entry).
     pub fn disable() -> Result<(), String> {
+        let _com = ComGuard::new()?;
         let folder = root_task_folder()?;
         if let Err(err) = unsafe { folder.DeleteTask(&BSTR::from(TASK_NAME), 0) } {
             // 0x80070002 = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): already absent.
@@ -285,14 +297,14 @@ mod windows_impl {
         }
 
         // Refresh path if task exists, is enabled, and points somewhere else.
-        let Some(task) = get_enabled_task() else {
+        let Some(enabled_task) = get_enabled_task() else {
             return false;
         };
         let Ok(exe) = current_exe_string() else {
             return true;
         };
         let expected_tag = format!("<Command>{}</Command>", xml_escape(&exe));
-        let xml_matches = unsafe { task.Xml() }
+        let xml_matches = unsafe { enabled_task.task.Xml() }
             .map(|bstr| bstr.to_string().contains(&expected_tag))
             .unwrap_or(false);
         if !xml_matches {

@@ -43,18 +43,19 @@ mod windows_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadImageW, PeekMessageW, PostMessageW,
-        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenuEx, TranslateMessage,
-        UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HHOOK, HICON, HMENU, IMAGE_ICON,
-        KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED,
-        MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXICON,
-        SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
-        WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos, GetMessageW,
+        GetSystemMetrics, GetWindowLongPtrW, IsWindow, KillTimer, LoadImageW, PeekMessageW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenuEx,
+        TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HHOOK, HICON, HMENU,
+        IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR, LR_SHARED, MENU_ITEM_FLAGS,
+        MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+        TRACK_POPUP_MENU_FLAGS, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY,
+        WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     use crate::audio::{AudioDevice, AudioEngine, ComGuard};
@@ -200,6 +201,7 @@ mod windows_impl {
 
     struct TrayState {
         hwnd: HWND,
+        hinstance: HINSTANCE,
         icon: HICON,
         taskbar_created_msg: u32,
         uxtheme: Option<HMODULE>,
@@ -207,7 +209,11 @@ mod windows_impl {
         add_error_logged: bool,
         menu_open: bool,
         dialog_open: bool,
+        closing: bool,
         hotkey_registered: bool,
+        /// Cached at startup sync and refreshed on in-app toggles; external
+        /// Scheduled Task changes (e.g. Task Scheduler UI) are reflected after
+        /// a restart or the next toggle.
         autostart_enabled: bool,
         tooltip: String,
         previous_device_id: Option<String>,
@@ -414,13 +420,22 @@ mod windows_impl {
         }
 
         fn apply_hotkey(&mut self, config: Option<HotkeyConfig>, notify_on_error: bool) {
+            if self.closing {
+                return;
+            }
             self.unregister_hotkey();
             let Some(hk) = config else {
                 return;
             };
             if hk.is_chord() || (hk.supports_blocking() && settings::block_hotkey_enabled()) {
-                match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
-                {
+                match unsafe {
+                    SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(ll_keyboard_proc),
+                        Some(self.hinstance),
+                        0,
+                    )
+                } {
                     Ok(hhook) => {
                         let mut guard = CHORD_HOOK.lock().unwrap_or_else(|p| p.into_inner());
                         *guard = Some(ChordHookState {
@@ -643,13 +658,18 @@ mod windows_impl {
         }
 
         fn run_dialog(&mut self, f: impl FnOnce(&mut Self)) {
-            if self.dialog_open {
+            if self.dialog_open || self.closing {
                 return;
             }
             self.cancel_pending_cycle();
             self.dialog_open = true;
             f(self);
             self.dialog_open = false;
+            if self.closing {
+                // The tray window may have been destroyed during the dialog's
+                // nested message loop; make sure the outer loop sees WM_QUIT.
+                unsafe { PostQuitMessage(0) };
+            }
         }
 
         fn open_hotkey_dialog(&mut self) {
@@ -659,7 +679,11 @@ mod windows_impl {
                 let existing = settings::cycle_hotkey();
                 this.unregister_hotkey();
 
-                match hotkey::capture_hotkey(existing.clone()) {
+                let result = hotkey::capture_hotkey(existing.clone());
+                if this.closing {
+                    return;
+                }
+                match result {
                     CaptureResult::Set(hk) => {
                         settings::set_cycle_hotkey(Some(hk.clone()));
                         this.apply_hotkey(Some(hk), true);
@@ -896,11 +920,19 @@ mod windows_impl {
             let ctrl_held = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
 
             self.menu_open = false;
+            if self.closing {
+                // Window was destroyed while the menu's modal loop was running.
+                unsafe { PostQuitMessage(0) };
+                return;
+            }
 
             match cmd {
                 0 => {}
                 CMD_AUTOSTART => {
-                    let enabled = self.autostart_enabled;
+                    // Query live state on toggle (rare) so external Task Scheduler
+                    // changes are corrected instead of acting on the stale cache.
+                    let enabled = autostart::is_enabled();
+                    self.autostart_enabled = enabled;
                     let res = if enabled {
                         autostart::disable()
                     } else {
@@ -1312,9 +1344,10 @@ mod windows_impl {
                     return LRESULT(0);
                 }
                 WM_DESTROY => {
+                    state.closing = true;
                     let _ = KillTimer(Some(hwnd), TIMER_RETRY_TRAY);
+                    let _ = EndMenu();
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(state_ptr));
                     PostQuitMessage(0);
                     return LRESULT(0);
                 }
@@ -1367,6 +1400,7 @@ mod windows_impl {
 
         let state = Box::new(TrayState {
             hwnd: HWND::default(),
+            hinstance,
             icon,
             taskbar_created_msg,
             uxtheme,
@@ -1374,6 +1408,7 @@ mod windows_impl {
             add_error_logged: false,
             menu_open: false,
             dialog_open: false,
+            closing: false,
             hotkey_registered: false,
             autostart_enabled: false,
             tooltip: "Windows Audio Switcher".to_string(),
@@ -1438,13 +1473,14 @@ mod windows_impl {
             }
         }
 
-        // Fallback cleanup if the message loop exited without WM_DESTROY.
-        let remaining = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayState;
-        if !remaining.is_null() {
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(remaining));
+        // The window proc no longer frees the state in WM_DESTROY because modal
+        // menu/dialog loops can still be using it. Free it exactly once here,
+        // after the message loop has fully unwound.
+        unsafe {
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = DestroyWindow(hwnd);
             }
+            drop(Box::from_raw(state_raw));
         }
 
         Ok(())
