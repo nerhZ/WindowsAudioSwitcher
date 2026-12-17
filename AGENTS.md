@@ -3,7 +3,8 @@
 Pure-Rust native Win32 tray app. Switches every Windows audio default role
 (Console / Multimedia / Communications) at once. No webview, no JS runtime, no
 main window - just a hidden Win32 tray window, an on-demand native context menu,
-and a tiny native modal prompt for binding the cycle hotkey.
+and native custom-painted modal dialogs (Settings window, hotkey capture,
+favourites/cycle-delay editors, hide-devices checklist).
 
 ## Commands (run from repo root)
 - Build / lint: `cargo build`, `cargo build --release`, `cargo clippy`
@@ -15,8 +16,8 @@ and a tiny native modal prompt for binding the cycle hotkey.
 
 ## Windows-only, but must stay cross-compilable
 All platform code is `#[cfg(target_os = "windows")]` with stubs for other
-platforms (`main.rs`, `tray.rs`, `hotkey.rs`, `audio/mod.rs`, `autostart.rs`,
-`updater.rs`, `log.rs`). Keep the stubs compiling.
+platforms (`main.rs`, `tray.rs`, `hotkey.rs`, `settings_ui.rs`, `audio/mod.rs`,
+`autostart.rs`, `updater.rs`, `log.rs`). Keep the stubs compiling.
 
 ## Diagnostics & Settings (release has no console)
 - `log::log_line()` appends (mutex-guarded) to
@@ -33,13 +34,18 @@ platforms (`main.rs`, `tray.rs`, `hotkey.rs`, `audio/mod.rs`, `autostart.rs`,
   broadcasts). Handles `Shell_NotifyIconW`, retries registration on early logon
   before Explorer starts, refreshes menu themes live on `ImmersiveColorSet`,
   registers the global cycle hotkey (`RegisterHotKey`), and builds the native
-  `HMENU` on demand when clicked (devices at top, `Ctrl+Click` stars,
-  `Shift+Click` hides, compact `Settings` submenu + `Quit`).
+  `HMENU` on demand when clicked (devices at top, `Ctrl+Click` favourites,
+  `Shift+Click` hides, `Settings…` window + `Quit`).
 - `src/tray.rs` clamps the menu anchor to `MONITORINFO.rcWork` (`TPM_BOTTOMALIGN`
   / `TPM_TOPALIGN`) before calling `TrackPopupMenuEx`, so the popup never
   overlaps the taskbar and never flickers. Escape `&` to `&&` in menu labels.
-- `src/hotkey.rs`: Tiny native Win32 dark/light-aware modal dialog to capture a
-  custom keybind (Esc cancels, Backspace/Delete clears).
+- `src/settings_ui.rs`: Native custom-painted modal Settings window with
+  instant-apply toggles, cycle hotkey/favourites/delay editors, unified Hide
+  devices checkbox checklist, sound/mixer shortcuts, update check, keyboard
+  navigation, and deferred tray side effects returned via `SettingsOutcome`.
+- `src/hotkey.rs`: Tiny native Win32 dark/light-aware modal dialogs and shared
+  GDI/DPI/theme painting helpers to capture a custom keybind (Esc cancels,
+  Backspace/Delete clears), edit favourites, and set the cycle delay.
 - `src/audio/`: Runs directly on the main STA thread (`AudioEngine` holds one
   persistent `IMMDeviceEnumerator`, `IPolicyConfig` vtable call, and a tightly
   filtered STA `IMMNotificationClient` that only posts `WM_UPDATE_TOOLTIP`). No

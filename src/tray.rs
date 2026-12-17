@@ -49,7 +49,7 @@ mod windows_impl {
         SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenuEx,
         TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HHOOK, HICON, HMENU,
         IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR, LR_SHARED, MENU_ITEM_FLAGS,
-        MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE,
+        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE,
         SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
         TRACK_POPUP_MENU_FLAGS, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY,
@@ -60,10 +60,10 @@ mod windows_impl {
 
     use crate::audio::{AudioDevice, AudioEngine, ComGuard};
     use crate::autostart;
-    use crate::hotkey::{self, CaptureResult};
     use crate::log::log_line;
     use crate::osd;
     use crate::settings::{self, HotkeyConfig};
+    use crate::settings_ui::{self, SettingsInit, SystemLink};
     use crate::updater::{self, ManualCheckResult};
 
     /// Window class name - also used by the NSIS installer to send `WM_CLOSE`
@@ -156,25 +156,12 @@ mod windows_impl {
     }
 
     // Menu command IDs (non-overlapping ranges).
-    const CMD_AUTOSTART: u32 = 1;
-    const CMD_UPDATE_CHECK_STARTUP: u32 = 2;
-    const CMD_AUTO_SYNC_ROLES: u32 = 3;
-    const CMD_SET_HOTKEY: u32 = 4;
-    const CMD_CHECK_UPDATES_NOW: u32 = 5;
-    const CMD_EDIT_CYCLE_DEVICES: u32 = 6;
-    const CMD_UNHIDE_ALL: u32 = 7;
-    const CMD_QUIT: u32 = 8;
-    const CMD_AUTO_SYNC_INPUT_ROLES: u32 = 9;
-    const CMD_SHOW_SWITCH_OSD: u32 = 10;
-    const CMD_OPEN_SOUND_SETTINGS: u32 = 11;
-    const CMD_OPEN_VOLUME_MIXER: u32 = 12;
-    const CMD_SET_CYCLE_DELAY: u32 = 13;
-    const CMD_UNMUTE_ON_SWITCH: u32 = 14;
+    const CMD_OPEN_SETTINGS: u32 = 1;
+    const CMD_QUIT: u32 = 2;
 
     const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(2);
 
     const CMD_DEVICE_BASE: u32 = 1_000;
-    const CMD_UNHIDE_BASE: u32 = 2_000;
 
     struct BalloonPayload {
         title: String,
@@ -672,47 +659,71 @@ mod windows_impl {
             }
         }
 
-        fn open_hotkey_dialog(&mut self) {
+        fn open_settings_dialog(&mut self, devices: Vec<(String, String)>) {
             self.run_dialog(|this| {
-                // Temporarily unregister so pressing the existing hotkey doesn't
-                // trigger a device cycle while the user is re-binding it.
-                let existing = settings::cycle_hotkey();
+                // Temporarily unregister so rebinding/capturing the cycle hotkey
+                // cannot trigger a device cycle through an existing binding.
                 this.unregister_hotkey();
-
-                let result = hotkey::capture_hotkey(existing.clone());
+                let outcome = settings_ui::show_settings(SettingsInit {
+                    devices,
+                    autostart_enabled: this.autostart_enabled,
+                });
                 if this.closing {
                     return;
                 }
-                match result {
-                    CaptureResult::Set(hk) => {
-                        settings::set_cycle_hotkey(Some(hk.clone()));
-                        this.apply_hotkey(Some(hk), true);
-                    }
-                    CaptureResult::Cleared => {
-                        settings::set_cycle_hotkey(None);
-                        log_line("hotkey: cleared");
-                    }
-                    CaptureResult::Cancelled => {
-                        this.apply_hotkey(existing, false);
-                    }
+                this.autostart_enabled = outcome.autostart_enabled;
+                this.apply_hotkey(settings::cycle_hotkey(), outcome.hotkey_changed);
+                if outcome.sync_roles {
+                    this.sync_split_roles(false);
+                }
+                if outcome.sync_input_roles {
+                    this.sync_split_roles(true);
+                }
+                match outcome.open_link {
+                    Some(SystemLink::SoundSettings) => open_uri(w!("ms-settings:sound")),
+                    Some(SystemLink::VolumeMixer) => open_uri(w!("ms-settings:apps-volume")),
+                    None => {}
+                }
+                if outcome.check_updates {
+                    this.spawn_manual_update_check();
                 }
             });
         }
 
-        fn open_cycle_devices_dialog(&mut self, devices: Vec<(String, String)>) {
-            self.run_dialog(|_| hotkey::edit_cycle_devices(devices));
-        }
-
-        fn open_cycle_delay_dialog(&mut self) {
-            self.run_dialog(|_| {
-                if let Some(ms) = hotkey::edit_cycle_delay(settings::cycle_delay_ms()) {
-                    settings::set_cycle_delay_ms(ms);
-                    log_line(&format!(
-                        "cycle delay: set to {}",
-                        settings::format_delay_label(ms)
-                    ));
-                }
-            });
+        fn spawn_manual_update_check(&self) {
+            let hwnd_raw = self.hwnd.0 as usize;
+            updater::spawn_manual_check(
+                move |result| {
+                    let (title, body) = match result {
+                        ManualCheckResult::UpToDate(v) => (
+                            "Windows Audio Switcher".to_string(),
+                            format!("You're up to date (v{v})."),
+                        ),
+                        ManualCheckResult::Installing(v) => (
+                            "Updating Windows Audio Switcher".to_string(),
+                            format!("Installing v{v}..."),
+                        ),
+                        ManualCheckResult::SkippedLocalBuild => (
+                            "Windows Audio Switcher".to_string(),
+                            format!(
+                                "Local dev build (v{}) - auto-update skipped.",
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                        ),
+                        ManualCheckResult::AlreadyChecking => (
+                            "Windows Audio Switcher".to_string(),
+                            "An update check is already in progress.".to_string(),
+                        ),
+                        ManualCheckResult::Failed(err) => (
+                            "Update Check Failed".to_string(),
+                            err,
+                        ),
+                    };
+                    let payload = Box::into_raw(Box::new(BalloonPayload { title, body }));
+                    post_msg(hwnd_raw, WM_SHOW_BALLOON, payload as isize);
+                },
+                move || post_msg(hwnd_raw, WM_CLOSE, 0),
+            );
         }
 
         fn show_context_menu(&mut self) {
@@ -752,26 +763,6 @@ mod windows_impl {
                 None => (1usize, 0usize),
             });
 
-            // Hidden entries: prefer live friendly name, fall back to saved name.
-            let hidden_entries: Vec<(String, String)> = snap
-                .hidden_devices
-                .iter()
-                .map(|hidden| {
-                    let label = devices
-                        .iter()
-                        .find(|d| d.id.eq_ignore_ascii_case(&hidden.id))
-                        .map(|d| d.name.clone())
-                        .unwrap_or_else(|| {
-                            if hidden.name.is_empty() {
-                                "Disconnected device".to_string()
-                            } else {
-                                format!("{} (disconnected)", hidden.name)
-                            }
-                        });
-                    (hidden.id.clone(), label)
-                })
-                .collect();
-
             let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
                 self.menu_open = false;
                 return;
@@ -783,7 +774,7 @@ mod windows_impl {
                     let msg = if devices.is_empty() {
                         "No playback devices found"
                     } else {
-                        "All devices hidden (open Settings \u{25B8} Hidden)"
+                        "All devices hidden (open Settings)"
                     };
                     append_str(hmenu, MF_STRING | MF_GRAYED, 0, msg);
                 } else {
@@ -804,97 +795,8 @@ mod windows_impl {
 
                 append_sep(hmenu);
 
-                // 2. Compact Settings submenu.
-                if let Ok(settings_menu) = CreatePopupMenu() {
-                    append_checked(
-                        settings_menu,
-                        CMD_AUTOSTART,
-                        "Start with Windows",
-                        self.autostart_enabled,
-                    );
-                    append_checked(
-                        settings_menu,
-                        CMD_UPDATE_CHECK_STARTUP,
-                        "Check for updates on startup",
-                        snap.update_check_on_startup,
-                    );
-                    append_checked(
-                        settings_menu,
-                        CMD_AUTO_SYNC_ROLES,
-                        "Auto-sync split roles",
-                        snap.auto_sync_roles,
-                    );
-                    append_checked(
-                        settings_menu,
-                        CMD_AUTO_SYNC_INPUT_ROLES,
-                        "Auto-sync split input roles",
-                        snap.auto_sync_input_roles,
-                    );
-                    append_checked(
-                        settings_menu,
-                        CMD_SHOW_SWITCH_OSD,
-                        "Show switch indicator",
-                        snap.show_switch_osd,
-                    );
-                    append_checked(
-                        settings_menu,
-                        CMD_UNMUTE_ON_SWITCH,
-                        "Unmute output on switch",
-                        snap.unmute_on_switch,
-                    );
-
-                    append_sep(settings_menu);
-
-                    let hk_label = match snap.cycle_hotkey {
-                        Some(hk) => format!("Cycle hotkey: {}", hk.display_label()),
-                        None => "Cycle hotkey: None".to_string(),
-                    };
-                    append_item(settings_menu, CMD_SET_HOTKEY, &hk_label);
-
-                    let star_title = if snap.starred_devices.is_empty() {
-                        "Cycle devices".to_string()
-                    } else {
-                        format!("Cycle devices ({})", snap.starred_devices.len())
-                    };
-                    append_item(settings_menu, CMD_EDIT_CYCLE_DEVICES, &star_title);
-
-                    let delay_title = format!(
-                        "Cycle delay: {}",
-                        settings::format_delay_label(snap.cycle_delay_ms)
-                    );
-                    append_item(settings_menu, CMD_SET_CYCLE_DELAY, &delay_title);
-
-                    // Hidden devices submenu - only shown when >= 1 device is hidden.
-                    if !hidden_entries.is_empty() {
-                        if let Ok(hidden_menu) = CreatePopupMenu() {
-                            for (idx, (_, label)) in hidden_entries.iter().enumerate() {
-                                append_item(hidden_menu, CMD_UNHIDE_BASE + idx as u32, label);
-                            }
-                            append_sep(hidden_menu);
-                            append_item(hidden_menu, CMD_UNHIDE_ALL, "Show all hidden devices");
-                            append_submenu(
-                                settings_menu,
-                                hidden_menu,
-                                &format!("Hidden devices ({})", hidden_entries.len()),
-                            );
-                        }
-                    }
-
-                    append_sep(settings_menu);
-                    append_item(settings_menu, CMD_OPEN_SOUND_SETTINGS, "Sound settings");
-                    append_item(settings_menu, CMD_OPEN_VOLUME_MIXER, "Volume mixer");
-
-                    append_sep(settings_menu);
-                    append_item(
-                        settings_menu,
-                        CMD_CHECK_UPDATES_NOW,
-                        &format!("Check for updates now (v{})", env!("CARGO_PKG_VERSION")),
-                    );
-
-                    append_submenu(hmenu, settings_menu, "Settings");
-                }
-
-                // 3. Quit.
+                // 2. Settings dialog and Quit.
+                append_item(hmenu, CMD_OPEN_SETTINGS, "Settings\u{2026}");
                 append_item(hmenu, CMD_QUIT, "Quit");
             }
 
@@ -928,126 +830,17 @@ mod windows_impl {
 
             match cmd {
                 0 => {}
-                CMD_AUTOSTART => {
-                    // Query live state on toggle (rare) so external Task Scheduler
-                    // changes are corrected instead of acting on the stale cache.
-                    let enabled = autostart::is_enabled();
-                    self.autostart_enabled = enabled;
-                    let res = if enabled {
-                        autostart::disable()
-                    } else {
-                        autostart::enable()
-                    };
-                    match res {
-                        Ok(_) => {
-                            self.autostart_enabled = !enabled;
-                            log_line(&format!(
-                                "autostart: {}",
-                                if enabled { "disabled" } else { "enabled" }
-                            ));
-                        }
-                        Err(err) => log_line(&format!(
-                            "autostart: {} failed: {err}",
-                            if enabled { "disable" } else { "enable" }
-                        )),
-                    }
-                }
-                CMD_UPDATE_CHECK_STARTUP => {
-                    toggle_setting(
-                        "update check on startup",
-                        settings::update_check_enabled,
-                        settings::set_update_check_enabled,
-                    );
-                }
-                CMD_AUTO_SYNC_ROLES => {
-                    if toggle_setting(
-                        "auto-sync split roles",
-                        settings::auto_sync_roles_enabled,
-                        settings::set_auto_sync_roles_enabled,
-                    ) {
-                        self.sync_split_roles(false);
-                    }
-                }
-                CMD_AUTO_SYNC_INPUT_ROLES => {
-                    if toggle_setting(
-                        "auto-sync split input roles",
-                        settings::auto_sync_input_roles_enabled,
-                        settings::set_auto_sync_input_roles_enabled,
-                    ) {
-                        self.sync_split_roles(true);
-                    }
-                }
-                CMD_SHOW_SWITCH_OSD => {
-                    toggle_setting(
-                        "switch indicator",
-                        settings::show_switch_osd_enabled,
-                        settings::set_show_switch_osd_enabled,
-                    );
-                }
-                CMD_UNMUTE_ON_SWITCH => {
-                    toggle_setting(
-                        "unmute output on switch",
-                        settings::unmute_on_switch_enabled,
-                        settings::set_unmute_on_switch_enabled,
-                    );
-                }
-                CMD_OPEN_SOUND_SETTINGS => open_uri(w!("ms-settings:sound")),
-                CMD_OPEN_VOLUME_MIXER => open_uri(w!("ms-settings:apps-volume")),
-                CMD_SET_HOTKEY => {
-                    self.open_hotkey_dialog();
-                }
-                CMD_EDIT_CYCLE_DEVICES => {
-                    let list: Vec<(String, String)> = visible_devices
+                CMD_OPEN_SETTINGS => {
+                    let list: Vec<(String, String)> = devices
                         .iter()
                         .map(|d| (d.id.clone(), d.name.clone()))
                         .collect();
-                    self.open_cycle_devices_dialog(list);
-                }
-                CMD_SET_CYCLE_DELAY => {
-                    self.open_cycle_delay_dialog();
-                }
-                CMD_UNHIDE_ALL => {
-                    settings::unhide_all();
-                }
-                CMD_CHECK_UPDATES_NOW => {
-                    let hwnd_raw = self.hwnd.0 as usize;
-                    updater::spawn_manual_check(
-                        move |result| {
-                            let (title, body) = match result {
-                                ManualCheckResult::UpToDate(v) => (
-                                    "Windows Audio Switcher".to_string(),
-                                    format!("You're up to date (v{v})."),
-                                ),
-                                ManualCheckResult::Installing(v) => (
-                                    "Updating Windows Audio Switcher".to_string(),
-                                    format!("Installing v{v}..."),
-                                ),
-                                ManualCheckResult::SkippedLocalBuild => (
-                                    "Windows Audio Switcher".to_string(),
-                                    format!(
-                                        "Local dev build (v{}) - auto-update skipped.",
-                                        env!("CARGO_PKG_VERSION")
-                                    ),
-                                ),
-                                ManualCheckResult::AlreadyChecking => (
-                                    "Windows Audio Switcher".to_string(),
-                                    "An update check is already in progress.".to_string(),
-                                ),
-                                ManualCheckResult::Failed(err) => (
-                                    "Update Check Failed".to_string(),
-                                    err,
-                                ),
-                            };
-                            let payload = Box::into_raw(Box::new(BalloonPayload { title, body }));
-                            post_msg(hwnd_raw, WM_SHOW_BALLOON, payload as isize);
-                        },
-                        move || post_msg(hwnd_raw, WM_CLOSE, 0),
-                    );
+                    self.open_settings_dialog(list);
                 }
                 CMD_QUIT => unsafe {
                     let _ = DestroyWindow(self.hwnd);
                 },
-                id if (CMD_DEVICE_BASE..CMD_UNHIDE_BASE).contains(&id) => {
+                id if id >= CMD_DEVICE_BASE => {
                     let idx = (id - CMD_DEVICE_BASE) as usize;
                     if let Some(device) = visible_devices.get(idx) {
                         if shift_held {
@@ -1063,13 +856,6 @@ mod windows_impl {
                                 "menu",
                             );
                         }
-                    }
-                }
-                id if id >= CMD_UNHIDE_BASE => {
-                    let idx = (id - CMD_UNHIDE_BASE) as usize;
-                    if let Some((hidden_id, label)) = hidden_entries.get(idx) {
-                        settings::unhide_device(hidden_id);
-                        log_line(&format!("devices: restored '{label}'"));
                     }
                 }
                 _ => {}
@@ -1116,13 +902,6 @@ mod windows_impl {
             .map(|d| d.id.clone())
     }
 
-    fn toggle_setting(label: &str, get: fn() -> bool, set: fn(bool)) -> bool {
-        let next = !get();
-        set(next);
-        log_line(&format!("{label}: {}", if next { "enabled" } else { "disabled" }));
-        next
-    }
-
     fn toggle_star_and_log(device: &AudioDevice) {
         let starred = settings::toggle_starred(&device.id);
         log_line(&format!(
@@ -1165,10 +944,6 @@ mod windows_impl {
 
     unsafe fn append_sep(hmenu: HMENU) {
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-    }
-
-    unsafe fn append_submenu(parent: HMENU, submenu: HMENU, title: &str) {
-        append_str(parent, MF_POPUP, submenu.0 as usize, title);
     }
 
     /// Cursor position and the work area of the monitor containing it.

@@ -18,8 +18,10 @@ pub enum CaptureResult {
 pub use windows_impl::{capture_hotkey, edit_cycle_delay, edit_cycle_devices};
 #[cfg(target_os = "windows")]
 pub(crate) use windows_impl::{
-    accent_colors, client_rect, cursor_monitor_dpi, dispatch_state, draw_text, dwm_set,
-    fill_solid, frame_solid, is_dark_mode, scale_px, OwnedFont,
+    accent_colors, adjusted_window_size, centered_origin, client_rect, close_modal,
+    cursor_monitor_dpi, dispatch_state, draw_button, draw_text, dwm_set, fill_solid, frame_solid,
+    handle_dpi_change, is_dark_mode, lparam_xy, pt_in_rect, run_modal_dialog, scale_px,
+    step_row_focus, AccentColors, DialogPalette, OwnedFont,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -185,8 +187,9 @@ mod windows_impl {
         AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-        VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+        GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT,
+        VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+        VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -262,18 +265,18 @@ mod windows_impl {
         }
     }
 
-    struct DialogPalette {
-        bg: COLORREF,
-        fg: COLORREF,
-        muted: COLORREF,
-        hover_bg: COLORREF,
-        checkbox_border: COLORREF,
-        btn_bg: COLORREF,
-        btn_hover: COLORREF,
-        cycle_divider: COLORREF,
-        delay_divider: COLORREF,
-        input_bg: COLORREF,
-        err: COLORREF,
+    pub(crate) struct DialogPalette {
+        pub(crate) bg: COLORREF,
+        pub(crate) fg: COLORREF,
+        pub(crate) muted: COLORREF,
+        pub(crate) hover_bg: COLORREF,
+        pub(crate) checkbox_border: COLORREF,
+        pub(crate) btn_bg: COLORREF,
+        pub(crate) btn_hover: COLORREF,
+        pub(crate) cycle_divider: COLORREF,
+        pub(crate) delay_divider: COLORREF,
+        pub(crate) input_bg: COLORREF,
+        pub(crate) err: COLORREF,
     }
 
     impl DialogPalette {
@@ -305,7 +308,7 @@ mod windows_impl {
             err: COLORREF(0x002B_2BC4),
         };
 
-        fn get(dark: bool) -> &'static Self {
+        pub(crate) fn get(dark: bool) -> &'static Self {
             if dark {
                 &Self::DARK
             } else {
@@ -451,7 +454,7 @@ mod windows_impl {
         DrawTextW(hdc, &mut wide, &mut rect, flags);
     }
 
-    unsafe fn draw_button(
+    pub(crate) unsafe fn draw_button(
         hdc: HDC,
         font: HFONT,
         rect: RECT,
@@ -497,13 +500,13 @@ mod windows_impl {
         handler(hwnd, &mut *ptr, msg, wparam, lparam)
     }
 
-    unsafe fn close_modal(hwnd: HWND, done: &AtomicBool) -> LRESULT {
+    pub(crate) unsafe fn close_modal(hwnd: HWND, done: &AtomicBool) -> LRESULT {
         done.store(true, Ordering::Release);
         let _ = DestroyWindow(hwnd);
         LRESULT(0)
     }
 
-    unsafe fn handle_dpi_change(
+    pub(crate) unsafe fn handle_dpi_change(
         hwnd: HWND,
         wparam: WPARAM,
         lparam: LPARAM,
@@ -529,7 +532,7 @@ mod windows_impl {
         LRESULT(0)
     }
 
-    fn adjusted_window_size(
+    pub(crate) fn adjusted_window_size(
         client_w_dip: i32,
         client_h_dip: i32,
         style: WINDOW_STYLE,
@@ -546,7 +549,7 @@ mod windows_impl {
         (rect.right - rect.left, rect.bottom - rect.top)
     }
 
-    fn centered_origin(w: i32, h: i32) -> (i32, i32) {
+    pub(crate) fn centered_origin(w: i32, h: i32) -> (i32, i32) {
         if let Some((_, mon)) = crate::tray::cursor_monitor_work_area() {
             let x = mon.left + ((mon.right - mon.left - w) / 2);
             let y = mon.top + ((mon.bottom - mon.top - h) / 2);
@@ -559,7 +562,7 @@ mod windows_impl {
         }
     }
 
-    fn run_modal_dialog<S>(
+    pub(crate) fn run_modal_dialog<S>(
         class_name: PCWSTR,
         title: PCWSTR,
         proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
@@ -644,11 +647,28 @@ mod windows_impl {
         }
     }
 
-    fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
+    pub(crate) fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
         x >= r.left && x < r.right && y >= r.top && y < r.bottom
     }
 
-    fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
+    /// Move a row-focus index with wrapping, staying in `0..len`.
+    pub(crate) fn step_row_focus(current: Option<usize>, delta: i32, len: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        Some(match current {
+            Some(idx) if idx < len => ((idx as i32 + delta).rem_euclid(len as i32)) as usize,
+            _ => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        })
+    }
+
+    pub(crate) fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
         let x = (lparam.0 as u32 & 0xFFFF) as i16 as i32;
         let y = ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32;
         (x, y)
@@ -1017,11 +1037,13 @@ mod windows_impl {
         .map_or(CaptureResult::Cancelled, |s| s.result)
     }
 
-    // ---- Cycle Devices checklist dialog ----
+    // ---- Favourite Devices checklist dialog ----
 
     struct CycleDialogState {
         items: Vec<(String, String, bool)>,
         hover_row: Option<usize>,
+        focused_row: Option<usize>,
+        focus_visible: bool,
         hover_clear: bool,
         hover_done: bool,
         dark_mode: bool,
@@ -1061,6 +1083,18 @@ mod windows_impl {
         (idx < item_count).then_some(idx)
     }
 
+    fn toggle_cycle_row(state: &mut CycleDialogState, idx: usize) {
+        let Some((id, name, checked)) = state.items.get_mut(idx) else {
+            return;
+        };
+        let starred = settings::toggle_starred(id);
+        *checked = starred;
+        log_line(&format!(
+            "devices: {} '{name}'",
+            if starred { "starred" } else { "unstarred" }
+        ));
+    }
+
     unsafe extern "system" fn cycle_dlg_proc(
         hwnd: HWND,
         msg: u32,
@@ -1098,13 +1132,9 @@ mod windows_impl {
                     let (x, y) = lparam_xy(lparam);
 
                     if let Some(idx) = hit_test_row(x, y, rc.right, state.items.len(), state.dpi) {
-                        let (id, name, checked) = &mut state.items[idx];
-                        let starred = settings::toggle_starred(id);
-                        *checked = starred;
-                        log_line(&format!(
-                            "devices: {} '{name}'",
-                            if starred { "starred" } else { "unstarred" }
-                        ));
+                        state.focused_row = Some(idx);
+                        state.focus_visible = false;
+                        toggle_cycle_row(state, idx);
                         let _ = InvalidateRect(Some(hwnd), None, true);
                         return LRESULT(0);
                     }
@@ -1127,8 +1157,32 @@ mod windows_impl {
                 }
                 WM_KEYDOWN => {
                     let vk = wparam.0 as u16;
-                    if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                    let repeat = (lparam.0 & (1 << 30)) != 0;
+                    if vk == VK_ESCAPE.0 {
                         return close_modal(hwnd, &state.done);
+                    }
+                    let back = vk == VK_UP.0 || vk == VK_LEFT.0;
+                    let forward = vk == VK_DOWN.0 || vk == VK_RIGHT.0;
+                    if back || forward {
+                        let delta = if back { -1 } else { 1 };
+                        state.focused_row =
+                            step_row_focus(state.focused_row, delta, state.items.len());
+                        state.focus_visible = true;
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
+                    if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                        if repeat {
+                            return LRESULT(0);
+                        }
+                        let Some(idx) = state.focused_row.filter(|&i| i < state.items.len())
+                        else {
+                            return close_modal(hwnd, &state.done);
+                        };
+                        state.focus_visible = true;
+                        toggle_cycle_row(state, idx);
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
                     }
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
@@ -1214,6 +1268,18 @@ mod windows_impl {
                                 name,
                                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                             );
+                            if state.focus_visible && state.focused_row == Some(idx) {
+                                frame_solid(
+                                    hdc,
+                                    RECT {
+                                        left: pad,
+                                        top,
+                                        right: rc.right - pad,
+                                        bottom: top + row_h,
+                                    },
+                                    state.accent.text,
+                                );
+                            }
                         }
                     }
 
@@ -1272,7 +1338,7 @@ mod windows_impl {
     }
 
     /// Open a modal native Win32 checklist dialog to star/unstar multiple
-    /// cycle devices without the menu dismissing after each click.
+    /// favourite (cycle) devices without the menu dismissing after each click.
     pub fn edit_cycle_devices(devices: Vec<(String, String)>) {
         let snap = settings::snapshot();
         let items: Vec<(String, String, bool)> = devices
@@ -1283,16 +1349,19 @@ mod windows_impl {
             })
             .collect();
         let client_h = CYCLE_PAD + (items.len().max(1) as i32) * CYCLE_ROW_H + CYCLE_FOOTER_H;
+        let initial_focus = if items.is_empty() { None } else { Some(0) };
 
         let _ = run_modal_dialog(
             CYCLE_CLASS,
-            w!("Cycle Devices"),
+            w!("Favourite Devices"),
             cycle_dlg_proc,
             CYCLE_CLIENT_W,
             client_h,
             |dpi, dark_mode, accent| CycleDialogState {
                 items,
                 hover_row: None,
+                focused_row: initial_focus,
+                focus_visible: false,
                 hover_clear: false,
                 hover_done: false,
                 dark_mode,
@@ -1676,6 +1745,19 @@ mod windows_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn step_row_focus_wraps_and_handles_empty_lists() {
+        use super::windows_impl::step_row_focus;
+
+        assert_eq!(step_row_focus(None, 1, 0), None);
+        assert_eq!(step_row_focus(None, 1, 3), Some(0));
+        assert_eq!(step_row_focus(None, -1, 3), Some(2));
+        assert_eq!(step_row_focus(Some(2), 1, 3), Some(0));
+        assert_eq!(step_row_focus(Some(0), -1, 3), Some(2));
+        assert_eq!(step_row_focus(Some(3), 1, 3), Some(0));
+    }
 
     fn colorref_rgb(color: u32) -> (f32, f32, f32) {
         (
