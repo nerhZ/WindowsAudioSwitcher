@@ -6,6 +6,8 @@ Prefer a faster switch? Left or right click the tray icon, middle-click to toggl
 
 ![Image of running application, with tray context menu](screenshots/image_1.png)
 
+![Windows Audio Switcher Settings window](screenshots/settings.png)
+
 Preview of device cycler through hotkey, with timed notification for confirming change (or switching again before switch takes place).
 
 ![Image of device cycler](screenshots/image.png)
