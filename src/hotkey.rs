@@ -1159,6 +1159,9 @@ mod windows_impl {
                     let vk = wparam.0 as u16;
                     let repeat = (lparam.0 & (1 << 30)) != 0;
                     if vk == VK_ESCAPE.0 {
+                        if repeat {
+                            return LRESULT(0);
+                        }
                         return close_modal(hwnd, &state.done);
                     }
                     let back = vk == VK_UP.0 || vk == VK_LEFT.0;
@@ -1497,11 +1500,18 @@ mod windows_impl {
                 }
                 WM_KEYDOWN => {
                     let vk = wparam.0 as u16;
+                    let repeat = (lparam.0 & (1 << 30)) != 0;
                     if vk == VK_ESCAPE.0 {
+                        if repeat {
+                            return LRESULT(0);
+                        }
                         state.result = None;
                         return close_modal(hwnd, &state.done);
                     }
                     if vk == VK_RETURN.0 {
+                        if repeat {
+                            return LRESULT(0);
+                        }
                         try_commit_delay(hwnd, state);
                         return LRESULT(0);
                     }
