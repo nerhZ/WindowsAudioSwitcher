@@ -42,7 +42,7 @@ pub fn show_settings(init: SettingsInit) -> SettingsOutcome {
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 mod layout {
     pub const CLIENT_W_DIP: i32 = 620;
     pub const CLIENT_H_DIP: i32 = 360;
